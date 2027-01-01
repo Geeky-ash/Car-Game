@@ -461,7 +461,11 @@ try {
     if (loseExt) loseExt.loseContext();
   }
 } catch (e) { /* assume GPU */ }
-var renderer = new THREE.WebGLRenderer({ antialias: !softwareGL, powerPreference: "high-performance" });
+/* antialias:false — the composer renders the scene into its own
+   MSAA target and blits a fullscreen quad to the canvas, so canvas
+   MSAA was pure resolve bandwidth with no visible effect. (On the
+   software-GL path there is no composer and MSAA was already off.) */
+var renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
 var isMobile = Math.min(window.innerWidth, window.innerHeight) < 700;
 var basePR = Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 1.75);
 renderer.setPixelRatio(basePR);
@@ -995,24 +999,32 @@ function segAabbT(x0, z0, x1, z1, c) {
 var lodDetailDist = 118, lodMidDist = 208;
 var OCC_SAMPLES = [[0, 0], [-26, -26], [26, -26], [-26, 26], [26, 26],
                    [0, -30], [0, 30], [-30, 0], [30, 0]];
+/* Reused broadphase scratch: a generation-stamped seen array and a
+   candidate list, so the occlusion sweep allocates nothing. */
+var occStamp = null, occGen = 0, occCand = [];
 function sectorOccluded(cx, cz, size) {
   var camX = camera.position.x, camZ = camera.position.z, camY = camera.position.y;
   var sc = (size || SECTOR) / SECTOR;
+  if (!occStamp || occStamp.length < colliders.length)
+    occStamp = new Int32Array(colliders.length);
   for (var si = 0; si < OCC_SAMPLES.length; si++) {
     var tx = cx + OCC_SAMPLES[si][0] * sc, tz = cz + OCC_SAMPLES[si][1] * sc;
     var blocked = false;
     /* broadphase: only colliders near the ray (grid cells marched
        along it) instead of every building in the city */
-    var seen = {}, cand = [];
+    occGen++;
+    occCand.length = 0;
     var steps = Math.max(1, Math.ceil(Math.hypot(tx - camX, tz - camZ) / 19));
     for (var st = 0; st <= steps; st++) {
       var cell = collidersAt(camX + (tx - camX) * st / steps,
                              camZ + (tz - camZ) * st / steps);
       for (var cj = 0; cj < cell.length; cj++)
-        if (!seen[cell[cj]]) { seen[cell[cj]] = 1; cand.push(cell[cj]); }
+        if (occStamp[cell[cj]] !== occGen) {
+          occStamp[cell[cj]] = occGen; occCand.push(cell[cj]);
+        }
     }
-    for (var ci = 0; ci < cand.length; ci++) {
-      var c = colliders[cand[ci]];
+    for (var ci = 0; ci < occCand.length; ci++) {
+      var c = colliders[occCand[ci]];
       if (!c.h || c.h < 7) continue;
       /* skip the block the sample sits in/on */
       if (tx > c.minX - 2 && tx < c.maxX + 2 && tz > c.minZ - 2 && tz < c.maxZ + 2) continue;
@@ -1674,27 +1686,34 @@ var propColliders = [];   /* {x,z,r} poles / trees / gantry legs */
    collide() runs up to 8 substeps per frame and stepTraffic checks
    every NPC against every building; scanning all ~200 buildings and
    ~300 props each time was pure CPU burn inside the city. */
-var GRID_CELL = 19, colliderGrid = {}, propGrid = {};
-function gridKey(cx, cz) { return cx + "," + cz; }
+/* Integer-keyed Maps: collidersAt runs per physics substep, per NPC
+   and per occlusion sample — string keys ("3,-7") allocated and
+   hashed on every call. Cell coords stay within ±512 (±9.7 km). */
+var GRID_CELL = 19, colliderGrid = new Map(), propGrid = new Map();
+function gridKey(cx, cz) { return (cx + 512) * 2048 + (cz + 512); }
 function buildColliderGrid() {
-  colliderGrid = {}; propGrid = {};
+  colliderGrid = new Map(); propGrid = new Map();
   colliders.forEach(function (c, i) {
     var x0 = Math.floor((c.minX - 3) / GRID_CELL), x1 = Math.floor((c.maxX + 3) / GRID_CELL);
     var z0 = Math.floor((c.minZ - 3) / GRID_CELL), z1 = Math.floor((c.maxZ + 3) / GRID_CELL);
     for (var gx = x0; gx <= x1; gx++)
       for (var gz = z0; gz <= z1; gz++) {
         var k = gridKey(gx, gz);
-        (colliderGrid[k] = colliderGrid[k] || []).push(i);
+        var cell = colliderGrid.get(k);
+        if (!cell) { cell = []; colliderGrid.set(k, cell); }
+        cell.push(i);
       }
   });
   propColliders.forEach(function (p, i) {
     var k = gridKey(Math.floor(p.x / GRID_CELL), Math.floor(p.z / GRID_CELL));
-    (propGrid[k] = propGrid[k] || []).push(i);
+    var cell = propGrid.get(k);
+    if (!cell) { cell = []; propGrid.set(k, cell); }
+    cell.push(i);
   });
 }
 function collidersAt(x, z) {
-  return colliderGrid[gridKey(Math.floor(x / GRID_CELL),
-                               Math.floor(z / GRID_CELL))] || EMPTY_LIST;
+  return colliderGrid.get(gridKey(Math.floor(x / GRID_CELL),
+                                   Math.floor(z / GRID_CELL))) || EMPTY_LIST;
 }
 var EMPTY_LIST = [];
 
@@ -4566,6 +4585,15 @@ player.add(cockpit);
    (1024px textures mid, 256px far) so a street full of them stays
    fast; the closest NPCs swap to full-detail hero instances (see
    updateHero) so a car beside you is never the reduced copy. */
+/* Orientation audit (2027-01-01): every model x every LOD rendered
+   from the chase camera (behind the car, game forward = -Z) and
+   read visually — taillights/plate/exhaust must face the camera.
+   Cyberpunk, 959 (rotY PI), C7 pre-release, Élise and Tesla were
+   correct; ZR1 and Stingray C8 showed headlights/grille and are
+   flipped below. Do NOT re-derive orientation from WHEEL_FL tags:
+   on those two models the tags are on the rear axle, which is how
+   heading-vector tests kept "passing" while the cars drove
+   nose-backward on screen. */
 var CAR_DEFS = [
   { id: "cyber", name: "CYBERPUNK CAR", short: "Cyberpunk Car",
     title: "Cyberpunk car", author: "4d_Bob",
@@ -4591,11 +4619,15 @@ var CAR_DEFS = [
     authorUrl: "https://sketchfab.com/niev",
     license: "CC-BY-4.0", licenseUrl: "http://creativecommons.org/licenses/by/4.0/",
     url: "assets/model-04.b64", npcUrl: "assets/model-05.b64", farUrl: "assets/model-06.b64",
-    /* ZR1 model nose points +X (front axle at x=+1.45 in all three
-       LOD files). rotY +PI/2 maps +X to -Z, the game's forward.
-       The old -PI/2 mapped the nose to +Z: the car drove tail-first
-       with steering on the rear axle, masked by a wheel-tag swap. */
-    scale: 0.8776, rotY: Math.PI / 2, off: [0.006, 0, -0.022], dims: { w: 1.96, l: 4.51, h: 1.15 },
+    /* VISUALLY VERIFIED (chase-camera renders of all three LODs):
+       the ZR1 nose points -X — headlights/splitter at x=-2.5, wing,
+       taillights and quad exhaust at x=+2.5. The WHEEL_FL/FR tags
+       sit at x=+1.45, i.e. on the REAR axle; trusting the tags is
+       what kept flipping this car the wrong way. rotY -PI/2 maps
+       -X to -Z (game forward); wheelSwap makes the true front
+       axle (tagged RL/RR) the steering one. */
+    scale: 0.8776, rotY: -Math.PI / 2, off: [0.009, 0, -0.023], wheelSwap: true,
+    dims: { w: 1.96, l: 4.51, h: 1.15 },
     wheelR: 0.32, top: 72, accel: 19.0, handling: 0.92, grip: 8.2,
     paintRe: /2340858/, brakeRe: /2340872/ },
   { id: "c7pre", name: "CORVETTE C7 STINGRAY", short: "Corvette C7 Stingray",
@@ -4613,7 +4645,15 @@ var CAR_DEFS = [
     authorUrl: "https://sketchfab.com/harrisondorn",
     license: "CC-BY-4.0", licenseUrl: "http://creativecommons.org/licenses/by/4.0/",
     url: "assets/model-10.b64", npcUrl: "assets/model-11.b64", farUrl: "assets/model-12.b64",
-    scale: 0.4962, rotY: 0, off: [0, 0, -1.4168], dims: { w: 1.94, l: 4.63, h: 1.30 },
+    /* VISUALLY VERIFIED (chase-camera renders of all three LODs):
+       this model's nose points +Z — grille/headlights at z=+7.5,
+       license plate, spoiler, taillights and exhaust at z=-1.8.
+       The WHEEL_FL/FR tags sit at z=0, the REAR axle. rotY PI maps
+       the nose to -Z (game forward) and the offset mirrors so the
+       body stays centred on the collision box; wheelSwap makes the
+       true front axle (tagged RL/RR) steer. */
+    scale: 0.4962, rotY: Math.PI, off: [0, 0, 1.4168], wheelSwap: true,
+    dims: { w: 1.94, l: 4.63, h: 1.30 },
     wheelR: 0.364, top: 68, accel: 17.5, handling: 0.98, grip: 8.6,
     paintRe: /^material$/, brakeRe: /Glass_Red|^Light$/ },
   { id: "elise", name: "LOTUS ÉLISE", short: "Lotus Élise",
@@ -4674,11 +4714,20 @@ function loadCarTemplate(url) {
        other models ship mostly untextured paint with rough/metal
        factors that read flat and pixelated up close.
      - tires go matte, lamps get emissive punch, interiors stay dim. */
-  var maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
   var defForUrl = null;
   CAR_DEFS.forEach(function (d) {
     if (d.url === url || d.npcUrl === url || d.farUrl === url) defForUrl = d;
   });
+  /* LOD-tiered shading cost: hero/player keeps anisotropy 16 and
+     clearcoat; the near NPC template (only seen 36-60 m, hero takes
+     over closer) gets 8; the far template (>60 m, in fog) gets 4
+     and plain standard materials — clearcoat's second specular lobe
+     is invisible at that range but was paid for every far car in
+     traffic, in the main pass and again in the mirror. */
+  var farTier = !!(defForUrl && url === defForUrl.farUrl && url !== defForUrl.url);
+  var npcTier = !!(defForUrl && url === defForUrl.npcUrl && url !== defForUrl.url);
+  var maxAniso = Math.min(farTier ? 4 : npcTier ? 8 : 16,
+                          renderer.capabilities.getMaxAnisotropy());
   function upgradeMat(m) {
     if (!m || m.userData.detailUpgraded) return m;
     var name = m.name || "";
@@ -4691,7 +4740,21 @@ function loadCarTemplate(url) {
     var isLamp = /light|lamp|feu|glow|led/i.test(name);
     var isInterior = /interior|seat|carpet|fabric|leather|dash|steering/i.test(name);
     var out = m;
-    if ((isPaint || isGlass || isChrome || isCarbon) && !m.isMeshPhysicalMaterial) {
+    if (farTier && m.isMeshPhysicalMaterial) {
+      /* strip clearcoat/specular lobes for the far LOD (see above) */
+      out = new THREE.MeshStandardMaterial();
+      ["name", "color", "map", "normalMap", "normalScale", "roughnessMap",
+       "metalnessMap", "aoMap", "aoMapIntensity", "emissive", "emissiveMap",
+       "emissiveIntensity", "alphaMap", "transparent", "opacity", "side",
+       "depthWrite", "depthTest", "vertexColors", "flatShading",
+       "envMapIntensity", "metalness", "roughness", "alphaTest",
+       "polygonOffset", "polygonOffsetFactor", "polygonOffsetUnits"
+      ].forEach(function (k) { if (m[k] !== undefined) out[k] = m[k]; });
+      if (m.normalScale && out.normalScale) out.normalScale = m.normalScale.clone();
+      if (m.color && out.color) out.color = m.color.clone();
+      if (m.emissive && out.emissive) out.emissive = m.emissive.clone();
+    } else if (!farTier && (isPaint || isGlass || isChrome || isCarbon) &&
+               !m.isMeshPhysicalMaterial) {
       out = new THREE.MeshPhysicalMaterial();
       ["name", "color", "map", "normalMap", "normalScale", "roughnessMap",
        "metalnessMap", "aoMap", "aoMapIntensity", "emissive", "emissiveMap",
@@ -4707,25 +4770,25 @@ function loadCarTemplate(url) {
       out = m;
     }
     if (isPaint) {
-      out.clearcoat = 1; out.clearcoatRoughness = 0.05;
+      if (out.clearcoat !== undefined) { out.clearcoat = 1; out.clearcoatRoughness = 0.05; }
       out.roughness = out.roughnessMap ? Math.min(out.roughness, 0.55)
                                        : Math.min(Math.max(out.roughness, 0.08), 0.30);
       out.metalness = out.metalnessMap ? Math.min(out.metalness, 0.65) : 0.45;
       out.envMapIntensity = 1.8;
       if (out.specularIntensity !== undefined) out.specularIntensity = 1.15;
     } else if (isGlass) {
-      out.clearcoat = 1; out.clearcoatRoughness = 0.03;
+      if (out.clearcoat !== undefined) { out.clearcoat = 1; out.clearcoatRoughness = 0.03; }
       out.roughness = Math.min(out.roughness, 0.06);
       out.metalness = 0;
       out.envMapIntensity = 2.4;
       if (out.specularIntensity !== undefined) out.specularIntensity = 1.3;
     } else if (isChrome) {
-      out.clearcoat = 0.5; out.clearcoatRoughness = 0.08;
+      if (out.clearcoat !== undefined) { out.clearcoat = 0.5; out.clearcoatRoughness = 0.08; }
       out.metalness = 0.95;
       out.roughness = Math.min(Math.max(out.roughness, 0.05), 0.16);
       out.envMapIntensity = 2.4;
     } else if (isCarbon) {
-      out.clearcoat = 0.85; out.clearcoatRoughness = 0.12;
+      if (out.clearcoat !== undefined) { out.clearcoat = 0.85; out.clearcoatRoughness = 0.12; }
       out.roughness = Math.min(out.roughness, 0.38);
       out.envMapIntensity = 1.5;
     } else if (isTire) {
@@ -4876,6 +4939,12 @@ function buildCarInstance(def, template, opts) {
        its real size next to the rest of the fleet */
     if (def.hideRe && def.hideRe.test(o.name || "")) { o.visible = false; return; }
     var tag = /^WHEEL_(FL|FR|RL|RR)$/.test(o.name || "") ? o.name : null;
+    /* Models whose authored nose points +Z/+X carry their FL/FR tags
+       on the rear axle (verified visually — see CAR_DEFS). Swap the
+       F/R letter so rigFront is always the axle under the headlights
+       and steering never happens at the tail. */
+    if (tag && def.wheelSwap)
+      tag = "WHEEL_" + (tag.charAt(6) === "F" ? "R" : "F") + tag.charAt(7);
     o.material = Array.isArray(o.material)
       ? o.material.map(instanceMat) : instanceMat(o.material);
     var mats2 = Array.isArray(o.material) ? o.material : [o.material];
@@ -5046,27 +5115,40 @@ function addCarFx(wrap, def, isPlayer) {
   wrap.userData.tailGlow = tg;
 }
 function setInstanceOpacity(inst, k) {
-  inst.traverse(function (o) {
-    if (!o.isMesh) return;
-    var mats = Array.isArray(o.material) ? o.material : [o.material];
-    mats.forEach(function (m) {
-      if (!m) return;
-      var base = m.userData.baseOpacity === undefined ? 1 : m.userData.baseOpacity;
-      if (k >= 0.999 && base >= 0.999) {
-        /* Fully opaque again: leave the transparent pass entirely.
-           Leaving transparent=true after a crossfade kept every NPC
-           sorted, blended and depth-write-off for the rest of the
-           drive — a standing overdraw tax in traffic. */
-        m.transparent = false;
-        m.opacity = base;
-        m.depthWrite = true;
-      } else {
-        m.transparent = true;
-        m.opacity = base * k;
-        m.depthWrite = k > 0.97 && base > 0.97;
-      }
+  var ud = inst.userData;
+  if (ud._opK !== undefined && Math.abs(ud._opK - k) < 0.002) return;
+  ud._opK = k;
+  /* Cache the flat material list once: traversing a 200-node car
+     every frame for every NPC in the crossfade band was a steady
+     CPU tax in traffic. Materials are instance-cloned, so the list
+     stays valid for the instance's lifetime. */
+  if (!ud._opMats) {
+    ud._opMats = [];
+    inst.traverse(function (o) {
+      if (!o.isMesh) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(function (m) {
+        if (m && ud._opMats.indexOf(m) < 0) ud._opMats.push(m);
+      });
     });
-  });
+  }
+  for (var i = 0; i < ud._opMats.length; i++) {
+    var m = ud._opMats[i];
+    var base = m.userData.baseOpacity === undefined ? 1 : m.userData.baseOpacity;
+    if (k >= 0.999 && base >= 0.999) {
+      /* Fully opaque again: leave the transparent pass entirely.
+         Leaving transparent=true after a crossfade kept every NPC
+         sorted, blended and depth-write-off for the rest of the
+         drive — a standing overdraw tax in traffic. */
+      m.transparent = false;
+      m.opacity = base;
+      m.depthWrite = true;
+    } else {
+      m.transparent = true;
+      m.opacity = base * k;
+      m.depthWrite = k > 0.97 && base > 0.97;
+    }
+  }
 }
 function tintCarInstance(inst, colorHex) {
   inst.userData.paintMats.forEach(function (m) {
@@ -5927,17 +6009,29 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
   traffic.push(t);
   return t;
 }
-function spawnParkedCar(def, template) {
+function spawnParkedCar(def, template, farTemplate) {
   var near = buildCarInstance(def, template,
     { player: false, cloneAll: true, noFx: true, reflect: true });
+  /* parked cars get the same far LOD traffic has: they were drawn
+     with the near template out to 190 m — a street of them was a
+     standing triangle/draw-call tax for sub-pixel detail */
+  var far = farTemplate && farTemplate !== template
+    ? buildCarInstance(def, farTemplate,
+        { player: false, cloneAll: true, noFx: true, reflect: false, far: true })
+    : null;
   var tint = pick(TRAFFIC_COLORS);
-  if (!def.cyber) tintCarInstance(near, tint);
+  if (!def.cyber) {
+    tintCarInstance(near, tint);
+    if (far) tintCarInstance(far, tint);
+  }
   var inst = new THREE.Group();
   inst.add(near);
+  if (far) { far.visible = false; inst.add(far); }
   addCarFx(inst, def, false);
-  inst.userData = { near: near, far: null, lodK: 0, tint: tint,
-    hero: null, heroState: 0, heroActive: false,
-    brakeMats: near.userData.brakeMats, tailGlow: inst.userData.tailGlow };
+  inst.userData = { near: near, far: far, lodK: 0, tint: tint,
+    hero: null, heroState: 0, heroActive: false, parkedFar: false,
+    brakeMats: near.userData.brakeMats.concat(far ? far.userData.brakeMats : []),
+    tailGlow: inst.userData.tailGlow };
   for (var tries = 0; tries < 12; tries++) {
     var vertical = Math.random() < 0.5;
     var road = pick(ROADS), along = rand(-BOUND + 24, BOUND - 24);
@@ -5946,8 +6040,11 @@ function spawnParkedCar(def, template) {
     var side = pick([-7.15, 7.15]);
     var x = vertical ? road + side : along;
     var z = vertical ? along : road + side;
+    /* parked facing the left-hand traffic flow on their side:
+       west kerb northbound, east kerb southbound, north kerb
+       eastbound, south kerb westbound (nose = -sin/-cos of angle) */
     var angle = vertical ? (side < 0 ? 0 : Math.PI)
-                         : (side < 0 ? Math.PI / 2 : -Math.PI / 2);
+                         : (side < 0 ? -Math.PI / 2 : Math.PI / 2);
     inst.position.set(x, 0, z);
     inst.rotation.y = angle;
     scene.add(inst);
@@ -5964,7 +6061,7 @@ var spawnJobs = [];
 function processSpawnJob() {
   var job = spawnJobs.shift();
   if (!job) return;
-  if (job.parked) spawnParkedCar(job.def, job.template);
+  if (job.parked) spawnParkedCar(job.def, job.template, job.farTemplate);
   else spawnTrafficCar(job.def, job.template, job.staged, job.farTemplate);
 }
 (function streamNpcCars() {
@@ -5988,7 +6085,7 @@ function processSpawnJob() {
       }
       while (parkedMade < parkedWanted && def.id !== "cyber" &&
              parkedMade < (idx) * 3) {
-        spawnJobs.push({ def: def, template: template, parked: true });
+        spawnJobs.push({ def: def, template: template, farTemplate: farTemplate, parked: true });
         parkedMade++;
       }
       setTimeout(next, 60);
@@ -6050,6 +6147,7 @@ function setHeroActive(owner, on) {
   if (ud.hero) ud.hero.visible = on;
   ud.near.visible = !on;
   if (on && ud.far) ud.far.visible = false;
+  if (!on) ud.parkedFar = false;   /* parked LOD tick re-decides */
 }
 function disposeHero(owner) {
   var ud = owner.obj.userData;
@@ -6067,8 +6165,10 @@ function disposeHero(owner) {
 }
 /* Called with the car's distance to the player each frame (traffic)
    or on the parked-car visibility tick. Hysteresis: upgrade inside
-   26 m, hold until 34 m; prefetch the template from 55 m so the
-   build finishes before the car is beside you. */
+   36 m, hold until 46 m; prefetch the template from 75 m so the
+   build finishes before the car is beside you. Thresholds kept at
+   the close-up-detail build's values: optimization must not trade
+   away nearby-car detail the player already asked to raise. */
 function updateHero(owner, distPlayer) {
   var ud = owner.obj.userData;
   if (!heroEligible(owner.def, distPlayer)) {
@@ -6266,7 +6366,13 @@ function resetCar() {
   kbX = 0; kbZ = 0; yawVel = 0;
   rockPitch = rockPitchV = rockRoll = rockRollV = 0;
 }
-function forwardVec() { return { x: -Math.sin(heading), z: -Math.cos(heading) }; }
+/* Shared scratch — every caller consumes x/z immediately and none
+   retains the object, so the hot path allocates nothing. */
+var _fwd = { x: 0, z: -1 };
+function forwardVec() {
+  _fwd.x = -Math.sin(heading); _fwd.z = -Math.cos(heading);
+  return _fwd;
+}
 
 var keyMap = {
   KeyW: "gas", ArrowUp: "gas", KeyS: "brake", ArrowDown: "brake",
@@ -6512,7 +6618,7 @@ function collide() {
   var nearProps = [];
   for (var pgx = pcx - 1; pgx <= pcx + 1; pgx++)
     for (var pgz = pcz - 1; pgz <= pcz + 1; pgz++) {
-      var cellProps = propGrid[gridKey(pgx, pgz)];
+      var cellProps = propGrid.get(gridKey(pgx, pgz));
       if (cellProps) nearProps.push.apply(nearProps, cellProps);
     }
   for (var pi = 0; pi < nearProps.length; pi++) {
@@ -6883,9 +6989,12 @@ function stepTraffic(dt) {
     var ud = t.obj.userData;
     updateHero(t, distPlayer);
     if (ud.far && !ud.heroActive) {
-      var targetK = clamp((distPlayer - 60) / 28, 0, 1);
+      /* narrower crossfade band (64-86 m): both LODs draw inside it,
+         so a tighter band is less double-draw in traffic; the blend
+         rate below still hides the swap */
+      var targetK = clamp((distPlayer - 64) / 22, 0, 1);
       if (distPlayer < 40) ud.lodK = 0;
-      else if (distPlayer > 96) ud.lodK = 1;
+      else if (distPlayer > 92) ud.lodK = 1;
       else if (Math.abs(targetK - ud.lodK) > 0.02 || (targetK > 0 && targetK < 1))
         ud.lodK += (targetK - ud.lodK) * Math.min(1, dt * 5);
       var k = ud.lodK;
@@ -7122,10 +7231,11 @@ function stepCrossers(dt, time) {
 var snapCamera = true;
 var camPos = new THREE.Vector3(-4.4, 2.2, 38);
 var camLook = new THREE.Vector3(-4.4, 1.05, 20);
+var _camDesired = new THREE.Vector3(), _camLook = new THREE.Vector3();
 function updateCamera(dt, vf) {
   var f = forwardVec();
   var rx = Math.cos(heading), rz = -Math.sin(heading);
-  var desired = new THREE.Vector3(), look = new THREE.Vector3();
+  var desired = _camDesired, look = _camLook;
   var speedK = clamp(Math.abs(vf) / 62, 0, 1);
   if (camMode === 0) {            /* chase: low and close, car low in frame */
     var aspectK = clamp(1.18 / camera.aspect, 1, 1.48);
@@ -7173,31 +7283,46 @@ function updateCamera(dt, vf) {
 
 /* ================= HUD: minimap + speedometer ================= */
 var mm = $("minimap").getContext("2d");
+/* Static city layer rendered once; the 8 Hz minimap redraw becomes
+   one rotated blit + traffic dots instead of re-stroking every
+   block and road (identical pixels, far less canvas work). */
+var mmStatic = null, MM_STATIC_W = 440;
+function buildMinimapStatic(scale) {
+  mmStatic = document.createElement("canvas");
+  mmStatic.width = mmStatic.height = MM_STATIC_W;
+  var g = mmStatic.getContext("2d");
+  g.translate(MM_STATIC_W / 2, MM_STATIC_W / 2);
+  g.scale(scale, scale);
+  blockCenters.forEach(function (bx) {
+    blockCenters.forEach(function (bz) {
+      var park = parkBlocks[bx + "," + bz];
+      g.fillStyle = park ? "rgba(38,84,58,.55)" : "rgba(52,64,72,.42)";
+      g.fillRect(bx - 28, bz - 28, 56, 56);
+      g.fillStyle = "rgba(120,200,160,.14)";
+      g.beginPath(); g.arc(bx, bz, 13, 0, 7); g.fill();
+    });
+  });
+  g.strokeStyle = "rgba(148,163,175,.85)"; g.lineCap = "round";
+  g.lineWidth = 18;
+  ROADS.forEach(function (r) {
+    g.beginPath(); g.moveTo(r, -BOUND); g.lineTo(r, BOUND); g.stroke();
+    g.beginPath(); g.moveTo(-BOUND, r); g.lineTo(BOUND, r); g.stroke();
+  });
+}
 function drawMinimap() {
   var S = 264, c = S / 2, scale = S / 245;
+  if (!mmStatic) buildMinimapStatic(scale);
   mm.clearRect(0, 0, S, S);
   mm.save();
   mm.beginPath(); mm.arc(c, c, c - 2, 0, 7); mm.clip();
   mm.fillStyle = "rgba(10,17,21,.72)"; mm.fillRect(0, 0, S, S);
-  mm.translate(c, c); mm.rotate(heading); mm.translate(-px * scale, -pz * scale);
-  blockCenters.forEach(function (bx) {
-    blockCenters.forEach(function (bz) {
-      var park = parkBlocks[bx + "," + bz];
-      mm.fillStyle = park ? "rgba(38,84,58,.55)" : "rgba(52,64,72,.42)";
-      mm.fillRect((bx - 28) * scale, (bz - 28) * scale, 56 * scale, 56 * scale);
-      mm.fillStyle = "rgba(120,200,160,.14)";
-      mm.beginPath(); mm.arc(bx * scale, bz * scale, 13 * scale, 0, 7); mm.fill();
-    });
-  });
-  mm.strokeStyle = "rgba(148,163,175,.85)"; mm.lineCap = "round";
-  ROADS.forEach(function (r) {
-    mm.lineWidth = 18 * scale;
-    mm.beginPath(); mm.moveTo(r * scale, -BOUND * scale); mm.lineTo(r * scale, BOUND * scale); mm.stroke();
-    mm.beginPath(); mm.moveTo(-BOUND * scale, r * scale); mm.lineTo(BOUND * scale, r * scale); mm.stroke();
-  });
+  mm.translate(c, c); mm.rotate(heading);
+  mm.drawImage(mmStatic, -px * scale - MM_STATIC_W / 2,
+                         -pz * scale - MM_STATIC_W / 2);
   mm.fillStyle = "rgba(255,210,63,.9)";
   traffic.forEach(function (t) {
-    mm.beginPath(); mm.arc(t.x * scale, t.z * scale, 3.2, 0, 7); mm.fill();
+    mm.beginPath();
+    mm.arc((t.x - px) * scale, (t.z - pz) * scale, 3.2, 0, 7); mm.fill();
   });
   mm.restore();
   /* cyan route line ahead + player arrow, always pointing up */
@@ -7231,39 +7356,61 @@ function districtName() {
 }
 
 var arc = $("speedo-arc").getContext("2d");
+/* Static dial (outer arc, inactive ticks, numerals) rendered once;
+   per-km/h redraws blit it and stroke only the lit ticks + needle.
+   Same pixels, ~110 fewer canvas strokes per speed change. */
+var speedoStatic = null;
 function drawSpeedo(kmh) {
   var S = 336, c = S / 2, R = 150;
-  arc.clearRect(0, 0, S, S);
   var a0 = Math.PI * 0.80, a1 = Math.PI * 2.20;
   var rpm = kmh < 2 ? 0.06 : 0.14 + ((kmh - 1) % 42) / 42 * 0.8;
-  arc.lineCap = "butt";
-  /* thin outer arc, cyan sweeping to orange/red like the reference */
-  for (var oi = 0; oi < 72; oi++) {
-    var oa = a0 + oi / 72 * (a1 - a0), ok = oi / 72;
-    arc.strokeStyle = ok < 0.55
-      ? "rgba(25,211,230," + (0.95 - ok * 0.35) + ")"
-      : ok < 0.82 ? "rgba(255,150,40,.95)" : "rgba(255,46,58,.95)";
-    arc.lineWidth = 3;
-    arc.beginPath();
-    arc.arc(c, c, R + 4, oa, oa + (a1 - a0) / 72 + 0.004);
-    arc.stroke();
-  }
-  for (var i = 0; i <= 40; i++) {
-    var a = a0 + i / 40 * (a1 - a0), major = i % 5 === 0;
-    var active = i / 40 <= rpm, kk = i / 40;
-    arc.strokeStyle = active
-      ? (kk < 0.55 ? "#19d3e6" : kk < 0.82 ? "#ff961e" : "#ff2e3a")
-      : "rgba(235,242,255,.5)";
-    arc.lineWidth = major ? 5 : 3;
-    arc.beginPath();
-    arc.moveTo(c + Math.cos(a) * (R - 4), c + Math.sin(a) * (R - 4));
-    arc.lineTo(c + Math.cos(a) * (R - (major ? 26 : 17)), c + Math.sin(a) * (R - (major ? 26 : 17)));
-    arc.stroke();
-    if (major) {
-      arc.fillStyle = "rgba(240,246,255,.96)";
-      arc.font = "italic 700 23px Rajdhani, Arial"; arc.textAlign = "center"; arc.textBaseline = "middle";
-      arc.fillText(String(i / 5), c + Math.cos(a) * (R - 47), c + Math.sin(a) * (R - 47));
+  if (!speedoStatic) {
+    speedoStatic = document.createElement("canvas");
+    speedoStatic.width = speedoStatic.height = S;
+    var g = speedoStatic.getContext("2d");
+    g.lineCap = "butt";
+    /* thin outer arc, cyan sweeping to orange/red like the reference */
+    for (var oi = 0; oi < 72; oi++) {
+      var oa = a0 + oi / 72 * (a1 - a0), ok = oi / 72;
+      g.strokeStyle = ok < 0.55
+        ? "rgba(25,211,230," + (0.95 - ok * 0.35) + ")"
+        : ok < 0.82 ? "rgba(255,150,40,.95)" : "rgba(255,46,58,.95)";
+      g.lineWidth = 3;
+      g.beginPath();
+      g.arc(c, c, R + 4, oa, oa + (a1 - a0) / 72 + 0.004);
+      g.stroke();
     }
+    for (var i = 0; i <= 40; i++) {
+      var a = a0 + i / 40 * (a1 - a0), major = i % 5 === 0;
+      g.strokeStyle = "rgba(235,242,255,.5)";
+      g.lineWidth = major ? 5 : 3;
+      g.beginPath();
+      g.moveTo(c + Math.cos(a) * (R - 4), c + Math.sin(a) * (R - 4));
+      g.lineTo(c + Math.cos(a) * (R - (major ? 26 : 17)),
+               c + Math.sin(a) * (R - (major ? 26 : 17)));
+      g.stroke();
+      if (major) {
+        g.fillStyle = "rgba(240,246,255,.96)";
+        g.font = "italic 700 23px Rajdhani, Arial";
+        g.textAlign = "center"; g.textBaseline = "middle";
+        g.fillText(String(i / 5), c + Math.cos(a) * (R - 47),
+                   c + Math.sin(a) * (R - 47));
+      }
+    }
+  }
+  arc.clearRect(0, 0, S, S);
+  arc.drawImage(speedoStatic, 0, 0);
+  arc.lineCap = "butt";
+  var litTicks = Math.floor(rpm * 40);
+  for (var li = 0; li <= litTicks; li++) {
+    var la = a0 + li / 40 * (a1 - a0), lkk = li / 40;
+    arc.strokeStyle = lkk < 0.55 ? "#19d3e6" : lkk < 0.82 ? "#ff961e" : "#ff2e3a";
+    arc.lineWidth = li % 5 === 0 ? 5 : 3;
+    arc.beginPath();
+    arc.moveTo(c + Math.cos(la) * (R - 4), c + Math.sin(la) * (R - 4));
+    arc.lineTo(c + Math.cos(la) * (R - (li % 5 === 0 ? 26 : 17)),
+               c + Math.sin(la) * (R - (li % 5 === 0 ? 26 : 17)));
+    arc.stroke();
   }
   /* needle tick at current rpm */
   var na = a0 + rpm * (a1 - a0);
@@ -7367,13 +7514,23 @@ function animate() {
   stepCrossers(dt, elapsed);
   updateSectorVisibility();
   if (frameCount % 20 === 0) {
-    /* parked cars: distance visibility (they were always drawn) */
+    /* parked cars: distance visibility + far-LOD swap with
+       hysteresis (hero instance overrides both when close) */
     for (var pki = 0; pki < parkedCars.length; pki++) {
       var pk = parkedCars[pki];
       var pkDx = pk.x - px, pkDz = pk.z - pz;
       var pkD2 = pkDx * pkDx + pkDz * pkDz;
       pk.obj.visible = pkD2 < 36100;
       if (pk.def) updateHero(pk, Math.sqrt(pkD2));
+      var pkUd = pk.obj.userData;
+      if (pkUd.far && !pkUd.heroActive) {
+        var wantFar = pkUd.parkedFar ? pkD2 > 2704 : pkD2 > 3844;  /* 52/62 m */
+        if (wantFar !== pkUd.parkedFar) {
+          pkUd.parkedFar = wantFar;
+          pkUd.near.visible = !wantFar;
+          pkUd.far.visible = wantFar;
+        }
+      }
     }
   }
   updateSpray(dt);
@@ -7423,8 +7580,11 @@ function animate() {
     /* turntable preview: slow orbit around the selected car */
     garageAngle += dt * (reducedMotion ? 0.04 : 0.22);
     /* sway along an arc over the road so the camera never enters a
-       building; lookAt below the car lifts it into the upper frame */
-    var ga = 0.72 + Math.sin(garageAngle) * 0.78;
+       building; lookAt below the car lifts it into the upper frame.
+       Arc centred on the car's FRONT three-quarter (nose = -Z, so
+       the camera sits at -Z of the car): headlights and grille are
+       what you judge a car by in the garage. */
+    var ga = Math.PI + heading - 0.72 + Math.sin(garageAngle) * 0.78;
     var portrait = camera.aspect < 0.85;
     var gr = (5.6 + carStats.dims.l * 0.32) * (portrait ? 1.45 : camera.aspect < 1.15 ? 1.18 : 1);
     camera.position.set(px + Math.sin(ga) * gr, portrait ? 2.3 : 1.75,
@@ -7522,7 +7682,7 @@ function animate() {
       spawnTrafficCar: spawnTrafficCar
     };
   }
-  if (frameCount % 15 === 1) {
+  if (frameCount % 60 === 1) {
     window.__renderStats = {
       calls: renderer.info.render.calls,
       triangles: renderer.info.render.triangles,
@@ -7558,7 +7718,7 @@ function animate() {
     frameEma += (Math.min(rawDt * 1000, 100) - frameEma) * 0.05;
     fpsAccum += rawDt; fpsFrames++;
     dynTimer += rawDt;
-    if (!lowPower && dynTimer > 0.8) {
+    if (!lowPower && dynTimer > 0.5) {
       dynTimer = 0;
       var prCap = qualityLevel === 0 ? basePR
                 : qualityLevel === 1 ? Math.min(basePR, 1.5) : 1.25;
@@ -7578,9 +7738,14 @@ function animate() {
          through dense streets, and recover quickly afterwards. */
       var inspecting = garageOpen || Math.abs(vf) < 0.5;
       if (!inspecting && frameEma > 20.5 && dynPR > prFloor + 0.001) {
-        applyPixelRatio(Math.max(prFloor, dynPR - 0.08));
+        /* shed faster the further over budget we are, so a dense
+           interior street reaches a smooth frame rate in ~1 s
+           instead of juddering through several slow steps; floor,
+           cap and thresholds unchanged */
+        applyPixelRatio(Math.max(prFloor,
+          dynPR - (frameEma > 27 ? 0.16 : 0.08)));
       } else if (frameEma < (inspecting ? 26 : 17.6) && dynPR < prCap - 0.001) {
-        applyPixelRatio(Math.min(prCap, dynPR + (inspecting ? 0.2 : 0.1)));
+        applyPixelRatio(Math.min(prCap, dynPR + (inspecting ? 0.2 : 0.12)));
       }
     }
   }
