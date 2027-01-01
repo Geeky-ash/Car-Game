@@ -792,7 +792,7 @@ function sectorCenter(key, size) {
   return { x: (+parts[0]) * size - 190 + size / 2,
            z: (+parts[1]) * size - 190 + size / 2 };
 }
-var DETAIL_KEYS = /^(acUnit|roofAC|balcony|balconyRail|balconySideRail|balconyPlanter|shopMullion|junctionBox|conduit|antenna|antennaBar|hvac|bulkhead|roofTank|roofTankRoof|tankLeg|entryDoor|entryCanopy|canopyBracket|drain|manhole|signBracket|ucross)/;
+var DETAIL_KEYS = /^(acUnit|roofAC|balcony|balconyRail|balconySideRail|balconyPlanter|shopMullion|junctionBox|conduit|antenna|antennaBar|hvac|bulkhead|roofTank|roofTankRoof|tankLeg|entryDoor|entryCanopy|canopyBracket|drain|manhole|signBracket|ucross|tlVisor|tlPed|tlBracket|tlHanger|tlPlate|tlBand|tlCtrl|tlRim)/;
 /* skyline content stays visible to the fog; the rest LODs by tier */
 var TIER0_KEYS = /^(sign(?!House|Bracket)|shop(?![A-Z])|edge|slHead|tlLamp|slab)/;
 var CAST_KEYS = /^(vend|roofCone|barrierBar|gantryPole|rock)/;
@@ -876,7 +876,7 @@ function buildInstQueues() {
        housings, frames and brackets behind them */
     var reflect = /^(sign(?!House|Bracket)|shop(?![A-Z])|edge|slHead|tlLamp|slab|lanternLamp)/.test(key);
     var cast = CAST_KEYS.test(key);
-    var occlude = tier === 2 || /^(curb|gutter|slPole|slArm|slStrip|tlPole|tlArm|tlBox|upole|drainpipe|pilaster|parapet|cornice|awning|shopFrame|shopPillar|shopStep|baseAO|signHouse|vend|barrier|gantry|billboard|lantern)/.test(key);
+    var occlude = tier === 2 || /^(curb|gutter|slPole|slArm|slStrip|tlPole|tlArm|tlBox|tlBack|tlBase|upole|drainpipe|pilaster|parapet|cornice|awning|shopFrame|shopPillar|shopStep|baseAO|signHouse|vend|barrier|gantry|billboard|lantern)/.test(key);
     var m = q.mat, plain = m.isMeshStandardMaterial && !m.map && !m.emissiveMap &&
       !m.normalMap && !m.bumpMap && !m.roughnessMap && !m.metalnessMap;
     var mk = plain
@@ -2138,7 +2138,9 @@ ROADS.forEach(function (z) {
     }
   });
 });
-/* Crosswalks (zebra) at every intersection approach */
+/* Crosswalks (zebra) at every intersection approach, with a stop
+   line across the approaching (left-hand) lane just before each
+   crosswalk, aligned with the signal for that approach */
 ROADS.forEach(function (x) {
   ROADS.forEach(function (z) {
     [-1, 1].forEach(function (s) {
@@ -2146,6 +2148,10 @@ ROADS.forEach(function (x) {
         flatBox(1.5, 4.6, whiteMat, x + i * 2.35, z + s * (ROAD_HALF + 3.4), 0.04);
         flatBox(4.6, 1.5, whiteMat, x + s * (ROAD_HALF + 3.4), z + i * 2.35, 0.04);
       }
+      /* approach from z+s travelling -z*s: lane centre x - s*4.4 */
+      flatBox(7.6, 0.45, whiteMat, x - s * 4.4, z + s * (ROAD_HALF + 6.4), 0.045);
+      /* approach from x+s travelling -x*s: lane centre z + s*4.4 */
+      flatBox(0.45, 7.6, whiteMat, x + s * (ROAD_HALF + 6.4), z + s * 4.4, 0.045);
     });
   });
 });
@@ -3041,51 +3047,224 @@ ROADS.forEach(function (z) {
   }
 });
 
-/* Traffic lights */
+/* ================= Traffic lights (detailed) =================
+   Japanese-style horizontal signals on all four corners of every
+   intersection, each facing its approaching traffic across the
+   junction: tapered pole with base flange, reflective bands and a
+   control box; mast arm over the road with a tie rod; signal head
+   with backplate, rain cap, per-lamp rim + tunnel visor and a
+   domed LED lens; a pedestrian signal (standing / walking figure)
+   on the pole facing its crosswalk; and an intersection name
+   plate. Everything is instanced through queueInst, so the whole
+   city's signals cost a handful of sector-chunked draw calls.
+   Materials are PER AXIS (ns / ew): the old shared materials lit
+   every signal in the city the same colour at once. */
+var tlLensTex = canvasTex(128, 128, function (g) {
+  var gr = g.createRadialGradient(64, 64, 4, 64, 64, 64);
+  gr.addColorStop(0, "#ffffff"); gr.addColorStop(0.55, "#cfd4d8");
+  gr.addColorStop(1, "#7d838a");
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  g.fillStyle = "rgba(30,34,40,.35)";            /* LED dot matrix */
+  for (var y = 8; y < 128; y += 11)
+    for (var x = 8; x < 128; x += 11) {
+      g.beginPath(); g.arc(x, y, 2.1, 0, 7); g.fill();
+    }
+  g.strokeStyle = "rgba(40,46,54,.4)"; g.lineWidth = 2;
+  [22, 38, 54].forEach(function (r) {
+    g.beginPath(); g.arc(64, 64, r, 0, 7); g.stroke();   /* fresnel rings */
+  });
+});
+function tlLampMat(hex, dark) {
+  return new THREE.MeshStandardMaterial({
+    color: dark, map: tlLensTex, emissive: hex, emissiveMap: tlLensTex,
+    emissiveIntensity: 0.07, roughness: 0.32, metalness: 0.05 });
+}
+function tlGlowMat(hex) {
+  return new THREE.MeshBasicMaterial({ map: glowTex, color: hex,
+    transparent: true, opacity: 0, depthWrite: false,
+    blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+}
 var tlMats = {
-  red: new THREE.MeshStandardMaterial({ color: 0x330508, emissive: 0xff1a2e, emissiveIntensity: 0.25 }),
-  amber: new THREE.MeshStandardMaterial({ color: 0x332005, emissive: 0xffa500, emissiveIntensity: 0.25 }),
-  green: new THREE.MeshStandardMaterial({ color: 0x05331a, emissive: 0x1aff7a, emissiveIntensity: 0.25 })
+  ns: { red: tlLampMat(0xff1a2e, 0x3a0a0e), amber: tlLampMat(0xffa500, 0x3a2605),
+        green: tlLampMat(0x17e876, 0x06331a) },
+  ew: { red: tlLampMat(0xff1a2e, 0x3a0a0e), amber: tlLampMat(0xffa500, 0x3a2605),
+        green: tlLampMat(0x17e876, 0x06331a) }
 };
-var tlGlows = { red: [], amber: [], green: [] };
-var tlPoleGeo = new THREE.CylinderGeometry(0.1, 0.14, 6.2, 8);
-var tlArmGeo = new THREE.BoxGeometry(0.12, 0.12, 4.6);
-var tlBoxGeo = new THREE.BoxGeometry(1.5, 0.55, 0.4);
-var tlLampGeo = new THREE.CircleGeometry(0.17, 16);
-var tlBoxMat = new THREE.MeshStandardMaterial({ color: 0x181c24, roughness: 0.6 });
-function addTrafficLight(x, z, angle) {
+var tlGlowMats = {
+  ns: { red: tlGlowMat(0xff2a3e), amber: tlGlowMat(0xffb020), green: tlGlowMat(0x2aff8a) },
+  ew: { red: tlGlowMat(0xff2a3e), amber: tlGlowMat(0xffb020), green: tlGlowMat(0x2aff8a) }
+};
+/* pedestrian pictograms drawn as bold capsule figures */
+function pedFigureTex(walking) {
+  return canvasTex(96, 96, function (g) {
+    g.fillStyle = "#101216"; g.fillRect(0, 0, 96, 96);
+    g.strokeStyle = "#ffffff"; g.fillStyle = "#ffffff";
+    g.lineWidth = 9; g.lineCap = "round"; g.lineJoin = "round";
+    g.beginPath(); g.arc(walking ? 52 : 48, 17, 8, 0, 7); g.fill();
+    g.beginPath();
+    if (walking) {
+      g.moveTo(50, 27); g.lineTo(44, 52);              /* torso lean */
+      g.moveTo(48, 34); g.lineTo(64, 46);              /* arm forward */
+      g.moveTo(48, 34); g.lineTo(33, 48);              /* arm back */
+      g.moveTo(44, 52); g.lineTo(60, 66); g.lineTo(62, 86);  /* leg fwd */
+      g.moveTo(44, 52); g.lineTo(30, 68); g.lineTo(24, 84);  /* leg back */
+    } else {
+      g.moveTo(48, 27); g.lineTo(48, 54);
+      g.moveTo(48, 34); g.lineTo(36, 52);
+      g.moveTo(48, 34); g.lineTo(60, 52);
+      g.moveTo(48, 54); g.lineTo(40, 86);
+      g.moveTo(48, 54); g.lineTo(56, 86);
+    }
+    g.stroke();
+  });
+}
+var pedWalkTex = pedFigureTex(true), pedStopTex = pedFigureTex(false);
+function pedMat(hex, tex) {
+  return new THREE.MeshStandardMaterial({ color: 0x14161a, map: tex,
+    emissive: hex, emissiveMap: tex, emissiveIntensity: 0.07, roughness: 0.4 });
+}
+var pedMats = {
+  ns: { walk: pedMat(0x17e876, pedWalkTex), stop: pedMat(0xff1a2e, pedStopTex) },
+  ew: { walk: pedMat(0x17e876, pedWalkTex), stop: pedMat(0xff1a2e, pedStopTex) }
+};
+var pedFlashAxis = null;   /* axis whose walk figure is flashing */
+var tlPlateTex = canvasTex(256, 80, function (g, w, h) {
+  g.fillStyle = "#eef1f3"; g.fillRect(0, 0, w, h);
+  g.strokeStyle = "#1d4e89"; g.lineWidth = 6; g.strokeRect(4, 4, w - 8, h - 8);
+  g.fillStyle = "#173a5e"; g.textAlign = "center";
+  g.font = "700 40px 'Hiragino Sans','Noto Sans JP',sans-serif";
+  g.fillText("青葉一丁目", w / 2, 54);
+});
+var tlPlateMat = new THREE.MeshStandardMaterial({ map: tlPlateTex,
+  emissive: 0xffffff, emissiveMap: tlPlateTex, emissiveIntensity: 0.16,
+  roughness: 0.5 });
+var tlBoxMat = new THREE.MeshStandardMaterial({ color: 0x171b21, roughness: 0.55, metalness: 0.25 });
+var tlDarkMat = new THREE.MeshStandardMaterial({ color: 0x101318, roughness: 0.7,
+  metalness: 0.15, side: THREE.DoubleSide });
+var tlBandMat = new THREE.MeshStandardMaterial({ color: 0xb9c2ca, roughness: 0.35,
+  emissive: 0x8a949e, emissiveIntensity: 0.18 });
+var tlPoleGeo = new THREE.CylinderGeometry(0.085, 0.14, 6.7, 10);
+var tlBaseGeo = new THREE.CylinderGeometry(0.3, 0.36, 0.32, 12);
+var tlBandGeo = new THREE.CylinderGeometry(0.145, 0.155, 0.16, 10);
+var tlHeadGeo = new THREE.BoxGeometry(1.66, 0.6, 0.44);
+var tlBackGeo = new THREE.BoxGeometry(1.84, 0.78, 0.07);
+var tlLensGeo = new THREE.SphereGeometry(0.185, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2);
+tlLensGeo.rotateX(Math.PI / 2);               /* dome faces +z */
+var tlRimGeo = new THREE.CylinderGeometry(0.225, 0.225, 0.1, 20, 1, true);
+tlRimGeo.rotateX(Math.PI / 2);
+var tlVisorGeo = new THREE.CylinderGeometry(0.245, 0.245, 0.44, 16, 1, true, 0, Math.PI);
+tlVisorGeo.rotateX(Math.PI / 2);              /* axis -> z, shell on +x half */
+tlVisorGeo.rotateZ(Math.PI / 2);              /* shell -> top half (hood) */
+var tlPedHeadGeo = new THREE.BoxGeometry(0.52, 0.92, 0.3);
+var tlPedLensGeo = new THREE.PlaneGeometry(0.34, 0.34);
+/* angle: lamp-face normal direction (toward approaching drivers).
+   Local frame: +z toward drivers, +x toward the road centre (the
+   arm reaches local +x from the corner pole over the carriageway).
+   axis: vehicle axis this signal serves; the pedestrian head on
+   the pole serves the crosswalk across that axis's road, so its
+   walk phase follows the OTHER axis. */
+function addTrafficLight(x, z, angle, axis) {
   var ca = Math.cos(angle), sa = Math.sin(angle);
   function wp(lx, lz) { return [x + lx * ca + lz * sa, z - lx * sa + lz * ca]; }
-  var p1 = wp(0, 0), p2 = wp(0, 2.2), p3 = wp(0, 4.3);
-  queueInst("tlPole", tlPoleGeo, poleMat, p1[0], 3.1, p1[1], angle);
-  propColliders.push({ x: p1[0], z: p1[1], r: 0.3 });
-  queueInst("tlArm", tlArmGeo, poleMat, p2[0], 6.1, p2[1], angle);
-  queueInst("tlBox", tlBoxGeo, tlBoxMat, p3[0], 5.75, p3[1], angle);
-  ["red", "amber", "green"].forEach(function (c, i) {
-    var lp = wp(-0.48 + i * 0.48, 4.52);
-    queueInst("tlLamp" + c, tlLampGeo, tlMats[c], lp[0], 5.75, lp[1], angle);
+  var headX = 4.7, headY = 5.62;              /* head centre, local */
+  var p;
+  /* pole, base flange, reflective bands, control box */
+  queueInst("tlPole", tlPoleGeo, poleMat, x, 3.35, z, angle);
+  propColliders.push({ x: x, z: z, r: 0.32 });
+  queueInst("tlBase", tlBaseGeo, tlBoxMat, x, 0.16, z, angle);
+  queueInst("tlBand", tlBandGeo, tlBandMat, x, 1.05, z, angle);
+  queueInst("tlBand", tlBandGeo, tlBandMat, x, 1.42, z, angle);
+  p = wp(-0.24, -0.1);
+  queueInst("tlCtrl", unitBoxGeo || (unitBoxGeo = new THREE.BoxGeometry(1, 1, 1)),
+    tlBoxMat, p[0], 1.55, p[1], angle, 0.34, 0.62, 0.24);
+  /* mast arm over the road + tie rod back to the pole top */
+  p = wp(headX / 2, -0.12);
+  queueInst("tlArm", unitBoxGeo, poleMat, p[0], 6.28, p[1], angle,
+    headX + 0.3, 0.13, 0.13);
+  p = wp(headX / 2, -0.12);
+  queueInst("tlBracket", unitBoxGeo, poleMat, p[0], 6.52, p[1], angle,
+    headX + 0.55, 0.045, 0.045, 0, -0.1);
+  /* hangers arm -> head */
+  [-0.58, 0.58].forEach(function (off) {
+    p = wp(headX + off, -0.12);
+    queueInst("tlHanger", unitBoxGeo, poleMat, p[0], 6.08, p[1], angle,
+      0.06, 0.42, 0.06);
   });
+  /* signal head: backplate, housing, rain cap */
+  p = wp(headX, -0.28);
+  queueInst("tlBack", tlBackGeo, tlDarkMat, p[0], headY, p[1], angle);
+  p = wp(headX, 0);
+  queueInst("tlBox", tlHeadGeo, tlBoxMat, p[0], headY, p[1], angle);
+  p = wp(headX, 0.02);
+  queueInst("tlBracket", unitBoxGeo, tlBoxMat, p[0], headY + 0.36, p[1], angle,
+    1.78, 0.07, 0.62, -0.16, 0);
+  /* lamps red / amber / green, driver-left to right; each with rim,
+     tunnel visor, domed lens and a phase-driven glow quad */
+  ["red", "amber", "green"].forEach(function (c, i) {
+    var lx = headX - 0.52 + i * 0.52;
+    p = wp(lx, 0.24);
+    queueInst("tlRim", tlRimGeo, tlDarkMat, p[0], headY, p[1], angle);
+    p = wp(lx, 0.42);
+    queueInst("tlVisor", tlVisorGeo, tlDarkMat, p[0], headY + 0.02, p[1], angle);
+    p = wp(lx, 0.2);
+    queueInst("tlLamp" + axis + c, tlLensGeo, tlMats[axis][c],
+      p[0], headY, p[1], angle, 1, 1, 0.5);
+    p = wp(lx, 0.55);
+    queueInst("tlLampGlow" + axis + c, unitPlaneGeo || (unitPlaneGeo = new THREE.PlaneGeometry(1, 1)),
+      tlGlowMats[axis][c], p[0], headY, p[1], angle, 1.35, 1.35, 1);
+  });
+  /* pedestrian signal on the pole, facing along its crosswalk
+     (local +x: pedestrians waiting across the road look back) */
+  var pedAxis = axis === "ns" ? "ew" : "ns";
+  var pedRy = angle + Math.PI / 2;
+  p = wp(0.3, 0);
+  queueInst("tlPedBox", tlPedHeadGeo, tlBoxMat, p[0], 2.75, p[1], pedRy);
+  p = wp(0.47, 0);
+  queueInst("tlPed" + pedAxis + "stop", tlPedLensGeo, pedMats[pedAxis].stop,
+    p[0], 2.98, p[1], pedRy);
+  queueInst("tlPed" + pedAxis + "walk", tlPedLensGeo, pedMats[pedAxis].walk,
+    p[0], 2.52, p[1], pedRy);
+  /* small visors over the ped lenses */
+  [3.19, 2.73].forEach(function (vy) {
+    p = wp(0.56, 0);
+    queueInst("tlPedVisor", unitBoxGeo, tlBoxMat, p[0], vy, p[1], pedRy,
+      0.44, 0.05, 0.34, -0.3, 0);
+  });
+  /* intersection name plate facing approaching drivers */
+  p = wp(0, 0.17);
+  queueInst("tlPlate", unitPlaneGeo, tlPlateMat, p[0], 3.85, p[1], angle,
+    1.15, 0.36, 1);
 }
 ROADS.forEach(function (x) {
   ROADS.forEach(function (z) {
-    addTrafficLight(x + 10.6, z + 10.6, Math.PI);
-    addTrafficLight(x - 10.6, z - 10.6, 0);
-    if (x === 0 || z === 0) {
-      addTrafficLight(x + 10.6, z - 10.6, -Math.PI / 2);
-      addTrafficLight(x - 10.6, z + 10.6, Math.PI / 2);
-    }
+    /* one signal per approach, far-left corner (left-hand traffic),
+       head over the carriageway facing the approaching lane */
+    addTrafficLight(x + 10.6, z + 10.6, Math.PI, "ns");        /* travel +z */
+    addTrafficLight(x - 10.6, z - 10.6, 0, "ns");              /* travel -z */
+    addTrafficLight(x + 10.6, z - 10.6, -Math.PI / 2, "ew");   /* travel +x */
+    addTrafficLight(x - 10.6, z + 10.6, Math.PI / 2, "ew");    /* travel -x */
   });
 });
+/* phase cycle: 0 NS green, 1 NS amber, 2 all-red clearance,
+   3 EW green, 4 EW amber, 5 all-red clearance */
+function tlState(axis, phase) {
+  if (axis === "ns") return phase === 0 ? "green" : phase === 1 ? "amber" : "red";
+  return phase === 3 ? "green" : phase === 4 ? "amber" : "red";
+}
 function setTrafficPhase(phase) {
-  /* phase 0: N-S green, 1: N-S amber, 2: E-W green, 3: E-W amber (all share mats for simplicity) */
-  var nsGreen = phase === 0, amber = phase === 1 || phase === 3;
-  tlMats.green.emissiveIntensity = nsGreen || phase === 2 ? 1.9 : 0.15;
-  tlMats.amber.emissiveIntensity = amber ? 1.9 : 0.15;
-  tlMats.red.emissiveIntensity = amber ? 0.15 : (phase === 2 || phase === 0 ? 0.15 : 1.9);
-  if (phase === 0 || phase === 2) tlMats.red.emissiveIntensity = 0.15;
-  tlGlows.green.forEach(function (g) { g.material.opacity = tlMats.green.emissiveIntensity > 1 ? 0.3 : 0; });
-  tlGlows.amber.forEach(function (g) { g.material.opacity = amber ? 0.3 : 0; });
-  tlGlows.red.forEach(function (g) { g.material.opacity = tlMats.red.emissiveIntensity > 1 ? 0.3 : 0; });
+  ["ns", "ew"].forEach(function (axis) {
+    var st = tlState(axis, phase);
+    ["red", "amber", "green"].forEach(function (c) {
+      var lit = st === c;
+      tlMats[axis][c].emissiveIntensity = lit ? 2.7 : 0.07;
+      tlGlowMats[axis][c].opacity = lit ? 0.32 : 0;
+    });
+    /* pedestrians walk parallel to this axis's green, flash on its
+       amber (finish crossing), stop otherwise */
+    pedMats[axis].walk.emissiveIntensity = st === "green" ? 2.2 : 0.07;
+    pedMats[axis].stop.emissiveIntensity = st === "red" ? 2.2 : 0.07;
+  });
+  pedFlashAxis = phase === 1 ? "ns" : phase === 4 ? "ew" : null;
 }
 
 /* Overhead blue direction signs */
@@ -4362,8 +4541,9 @@ player.add(cockpit);
    every triangle and texture — only meshopt geometry compression,
    14-bit quantization and high-quality WebP textures. NPC traffic
    uses the SAME five models as distance LOD copies (simplified
-   geometry, 512px textures, shared materials) so a street full of
-   them stays fast; the car you drive is never reduced. */
+   geometry, 512px textures) so a street full of them stays fast;
+   the closest NPCs swap to full-detail hero instances (see
+   updateHero) so a car beside you is never the reduced copy. */
 var CAR_DEFS = [
   { id: "cyber", name: "CYBERPUNK CAR", short: "Cyberpunk Car",
     title: "Cyberpunk car", author: "4d_Bob",
@@ -4389,8 +4569,12 @@ var CAR_DEFS = [
     authorUrl: "https://sketchfab.com/niev",
     license: "CC-BY-4.0", licenseUrl: "http://creativecommons.org/licenses/by/4.0/",
     url: "assets/model-04.b64", npcUrl: "assets/model-05.b64", farUrl: "assets/model-06.b64",
-    scale: 0.8776, rotY: -Math.PI / 2, off: [0.006, 0, -0.022], dims: { w: 1.96, l: 4.51, h: 1.15 },
-    wheelR: 0.32, wheelSwap: true, top: 72, accel: 19.0, handling: 0.92, grip: 8.2,
+    /* ZR1 model nose points +X (front axle at x=+1.45 in all three
+       LOD files). rotY +PI/2 maps +X to -Z, the game's forward.
+       The old -PI/2 mapped the nose to +Z: the car drove tail-first
+       with steering on the rear axle, masked by a wheel-tag swap. */
+    scale: 0.8776, rotY: Math.PI / 2, off: [0.006, 0, -0.022], dims: { w: 1.96, l: 4.51, h: 1.15 },
+    wheelR: 0.32, top: 72, accel: 19.0, handling: 0.92, grip: 8.2,
     paintRe: /2340858/, brakeRe: /2340872/ },
   { id: "c7pre", name: "CORVETTE C7 STINGRAY", short: "Corvette C7 Stingray",
     title: "chevrolet corvette c7 stingray pre-release", author: "amogusstrikesback2",
@@ -4456,12 +4640,30 @@ function loadCarTemplate(url) {
     if (window.MeshoptDecoder && gltfLoader.setMeshoptDecoder)
       gltfLoader.setMeshoptDecoder(window.MeshoptDecoder);
   }
+  /* GLTF textures default to anisotropy 1: at grazing angles (a car
+     beside you, seen along its flank) they smear into blur even at
+     full resolution. Raise every car texture before first upload. */
+  var maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  function sharpen(scene) {
+    scene.traverse(function (o) {
+      if (!o.isMesh) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(function (m) {
+        if (!m) return;
+        ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap",
+         "emissiveMap"].forEach(function (k) {
+          if (m[k] && m[k].anisotropy < maxAniso) m[k].anisotropy = maxAniso;
+        });
+      });
+    });
+    return scene;
+  }
   var p;
   if (url === window.__cyberModelUrl && window.__cyberFetch) {
     p = window.__cyberFetch.then(function (buf) {
       if (!buf) throw new Error("cyber fetch failed");
       return new Promise(function (res, rej) {
-        gltfLoader.parse(buf, "", function (g) { res(g.scene); }, rej);
+        gltfLoader.parse(buf, "", function (g) { res(sharpen(g.scene)); }, rej);
       });
     });
   } else {
@@ -4470,7 +4672,7 @@ function loadCarTemplate(url) {
       return r.arrayBuffer();
     }).then(function (buf) {
       return new Promise(function (res, rej) {
-        gltfLoader.parse(buf, "", function (g) { res(g.scene); }, rej);
+        gltfLoader.parse(buf, "", function (g) { res(sharpen(g.scene)); }, rej);
       });
     });
   }
@@ -4543,8 +4745,6 @@ function buildCarInstance(def, template, opts) {
     return g.boundingSphere.radius *
       Math.max(Math.abs(tmpScale.x), Math.abs(tmpScale.y), Math.abs(tmpScale.z));
   }
-  var WHEEL_SWAP = { WHEEL_FL: "WHEEL_RR", WHEEL_FR: "WHEEL_RL",
-                     WHEEL_RL: "WHEEL_FR", WHEEL_RR: "WHEEL_FL" };
   inner.traverse(function (o) {
     if (!o.isMesh) return;
     /* Elise model carries a driver figure poking through the roof
@@ -4552,7 +4752,6 @@ function buildCarInstance(def, template, opts) {
        its real size next to the rest of the fleet */
     if (def.hideRe && def.hideRe.test(o.name || "")) { o.visible = false; return; }
     var tag = /^WHEEL_(FL|FR|RL|RR)$/.test(o.name || "") ? o.name : null;
-    if (tag && def.wheelSwap) tag = WHEEL_SWAP[tag];
     o.material = Array.isArray(o.material)
       ? o.material.map(instanceMat) : instanceMat(o.material);
     var mats2 = Array.isArray(o.material) ? o.material : [o.material];
@@ -4653,6 +4852,7 @@ function buildCarInstance(def, template, opts) {
       geo2.setIndex(idx);
       geo2.computeBoundingSphere();
       var mesh2 = new THREE.Mesh(geo2, g.mat);
+      mesh2.userData.ownedGeo = true;   /* merged copy: safe to dispose */
       mesh2.castShadow = !!opts.player && !softwareGL;
       mesh2.receiveShadow = true;
       if (opts.reflect !== false &&
@@ -5548,7 +5748,8 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
     farWheels: far ? far.userData.wheels : [],
     farFrontWheels: far ? far.userData.frontWheels : [],
     brakeMats: near.userData.brakeMats.concat(far ? far.userData.brakeMats : []),
-    tailGlow: inst.userData.tailGlow, near: near, far: far, lodK: 0
+    tailGlow: inst.userData.tailGlow, near: near, far: far, lodK: 0,
+    tint: tint, hero: null, heroState: 0, heroActive: false
   };
   var start, dx, dz;
   if (staged) {
@@ -5567,7 +5768,10 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
     obj: inst, def: def, x: start.x, z: start.z, dx: dx, dz: dz,
     angle: Math.atan2(-dx, -dz), speed: rand(8, 13), cruise: rand(8.5, 13.5),
     tx: 0, tz: 0, dims: def.dims, brakeGlow: 0, swerve: 0, swerveVel: 0,
-    honkCd: 0, brakeTimer: 0, prevSpeed: 0
+    honkCd: 0, brakeTimer: 0, prevSpeed: 0,
+    pushX: 0, pushZ: 0, yawVel: 0, sepTimer: 0,
+    rockPitch: 0, rockPitchV: 0, rockRoll: 0, rockRollV: 0,
+    basePitch: 0, baseRoll: 0
   };
   inst.rotation.y = t.angle;
   nextTarget(t, true);
@@ -5583,8 +5787,16 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
   return t;
 }
 function spawnParkedCar(def, template) {
-  var inst = buildCarInstance(def, template, { player: false });
-  if (!def.cyber) tintCarInstance(inst, pick(TRAFFIC_COLORS));
+  var near = buildCarInstance(def, template,
+    { player: false, cloneAll: true, noFx: true, reflect: true });
+  var tint = pick(TRAFFIC_COLORS);
+  if (!def.cyber) tintCarInstance(near, tint);
+  var inst = new THREE.Group();
+  inst.add(near);
+  addCarFx(inst, def, false);
+  inst.userData = { near: near, far: null, lodK: 0, tint: tint,
+    hero: null, heroState: 0, heroActive: false,
+    brakeMats: near.userData.brakeMats, tailGlow: inst.userData.tailGlow };
   for (var tries = 0; tries < 12; tries++) {
     var vertical = Math.random() < 0.5;
     var road = pick(ROADS), along = rand(-BOUND + 24, BOUND - 24);
@@ -5598,7 +5810,7 @@ function spawnParkedCar(def, template) {
     inst.position.set(x, 0, z);
     inst.rotation.y = angle;
     scene.add(inst);
-    parkedCars.push({ x: x, z: z, angle: angle, dims: def.dims, obj: inst });
+    parkedCars.push({ x: x, z: z, angle: angle, dims: def.dims, obj: inst, def: def });
     return;
   }
 }
@@ -5643,6 +5855,87 @@ function processSpawnJob() {
   }
   setTimeout(next, 350);
 })();
+
+/* ================= Near-NPC hero detail =================
+   The NPC "near" template is a decimated copy with 512px textures —
+   fine at 40 m, visibly soft and smeared when the car is beside
+   you. So the closest few NPCs (traffic or parked) swap to a
+   full-detail instance built from the player template: every
+   triangle, full-resolution textures, same tint. Built lazily one
+   per frame as a car approaches, cached while it stays in the
+   neighbourhood, disposed when it recycles far away. Capped so a
+   dense street never pays for more than a few hero cars. */
+var heroJobs = [];
+var heroActiveCount = 0;
+function heroEligible(def) {
+  return !def.cyber &&
+    (window.__forceHero || (!lowPower && qualityLevel < 2));
+}
+function requestHero(owner) {
+  /* owner: {obj, def} — traffic entry or parked entry */
+  var ud = owner.obj.userData;
+  if (ud.heroState !== 0 || !heroEligible(owner.def)) return;
+  ud.heroState = 1;
+  loadCarTemplate(owner.def.url).then(function (template) {
+    heroJobs.push({ owner: owner, template: template });
+  }).catch(function () { ud.heroState = 0; });
+}
+function processHeroJob() {
+  var job = heroJobs.shift();
+  if (!job) return;
+  var owner = job.owner, ud = owner.obj.userData;
+  if (ud.heroState !== 1) return;
+  var hero = buildCarInstance(owner.def, job.template,
+    { player: false, cloneAll: true, noFx: true, reflect: true });
+  if (!owner.def.cyber) tintCarInstance(hero, ud.tint);
+  hero.visible = false;
+  owner.obj.add(hero);
+  ud.hero = hero;
+  ud.heroState = 2;
+  ud.brakeMats = ud.brakeMats.concat(hero.userData.brakeMats);
+}
+function setHeroActive(owner, on) {
+  var ud = owner.obj.userData;
+  if (ud.heroActive === on) return;
+  if (on && !ud.hero) return;
+  ud.heroActive = on;
+  heroActiveCount += on ? 1 : -1;
+  if (ud.hero) ud.hero.visible = on;
+  ud.near.visible = !on;
+  if (on && ud.far) ud.far.visible = false;
+}
+function disposeHero(owner) {
+  var ud = owner.obj.userData;
+  if (ud.heroActive) setHeroActive(owner, false);
+  if (!ud.hero) { ud.heroState = 0; return; }
+  ud.hero.traverse(function (o) {
+    if (!o.isMesh) return;
+    if (o.userData.ownedGeo) o.geometry.dispose();
+    var mats = Array.isArray(o.material) ? o.material : [o.material];
+    mats.forEach(function (m) { if (m && m.dispose) m.dispose(); });
+  });
+  owner.obj.remove(ud.hero);
+  ud.hero = null;
+  ud.heroState = 0;
+}
+/* Called with the car's distance to the player each frame (traffic)
+   or on the parked-car visibility tick. Hysteresis: upgrade inside
+   26 m, hold until 34 m; prefetch the template from 55 m so the
+   build finishes before the car is beside you. */
+function updateHero(owner, distPlayer) {
+  var ud = owner.obj.userData;
+  if (!heroEligible(owner.def)) {
+    if (ud.heroActive) setHeroActive(owner, false);
+    return;
+  }
+  if (distPlayer < 55) requestHero(owner);
+  if (ud.heroActive) {
+    if (distPlayer > 34) setHeroActive(owner, false);
+  } else if (ud.hero && distPlayer < 26 &&
+             (heroActiveCount < 3 || distPlayer < 15)) {
+    setHeroActive(owner, true);
+  }
+}
 
 /* ================= Pedestrians with umbrellas ================= */
 var pedestrians = [];
@@ -5811,6 +6104,11 @@ var px = -4.4, pz = 30, heading = 0;         /* heading 0 = facing -z (north) */
 var vel = { x: 0, z: 0 };
 var steer = 0, steerTarget = 0;
 var trip = 0, shake = 0, crashCooldown = 0;
+/* Impact aftermath: knockback velocity (separation that tyre grip
+   doesn't instantly kill), yaw spin, and suspension rock springs */
+var kbX = 0, kbZ = 0, yawVel = 0;
+var rockPitch = 0, rockPitchV = 0, rockRoll = 0, rockRollV = 0;
+var basePitch = 0, baseRoll = 0;
 var camMode = 0;
 var CAM_NAMES = ["CHASE", "FRONT", "HOOD", "COCKPIT", "WIDE CHASE"];
 var input = { gas: false, brake: false, left: false, right: false, drift: false };
@@ -5818,6 +6116,8 @@ var started = false;
 
 function resetCar() {
   px = -4.4; pz = 30; heading = 0; vel.x = 0; vel.z = 0; steer = 0;
+  kbX = 0; kbZ = 0; yawVel = 0;
+  rockPitch = rockPitchV = rockRoll = rockRollV = 0;
 }
 function forwardVec() { return { x: -Math.sin(heading), z: -Math.cos(heading) }; }
 
@@ -5986,11 +6286,26 @@ function obbHit(ax, az, aAng, aHW, aHL, bx, bz, bAng, bHW, bHL) {
   }
   return { nx: bestNx, nz: bestNz, depth: bestDepth };
 }
+function screech(strength) {
+  if (!audio.ctx) return;
+  var ctx = audio.ctx, t = ctx.currentTime;
+  var src = ctx.createBufferSource(); src.buffer = audio.noiseBuf; src.loop = true;
+  var f = ctx.createBiquadFilter(); f.type = "bandpass"; f.Q.value = 7;
+  f.frequency.setValueAtTime(1150, t);
+  f.frequency.exponentialRampToValueAtTime(620, t + 0.55);
+  var g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(clamp(strength, 0.02, 0.16), t + 0.06);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
+  src.connect(f); f.connect(g); g.connect(audio.master);
+  src.start(t); src.stop(t + 0.65);
+}
 function impactFX(x, z, impact, hard) {
   if (crashCooldown > 0) return;
   crashCooldown = 0.45;
   shake = Math.min(1, impact / 24);
   thud(clamp(impact / 36, 0.08, 0.6));
+  if (impact > 6) screech(impact / 160);
   emitSparks(x, 0.55, z, Math.round(clamp(impact * 1.6, 6, 42)), clamp(impact * 0.28, 1.5, 7));
   for (var s = 0; s < 10; s++)
     emitSpray(x + rand(-0.8, 0.8), rand(0.2, 0.9), z + rand(-0.8, 0.8),
@@ -6000,12 +6315,27 @@ function impactFX(x, z, impact, hard) {
     if (impact > 19) damageSmoke = 6;       /* steam/smoke from the nose */
   }
 }
+/* Player impact aftermath: knockback separation velocity, yaw spin
+   from the contact offset, suspension rock. (nx,nz) points away
+   from the thing hit; (cx,cz) is the contact point. */
+function playerImpact(nx, nz, impact, cx, cz, kbScale) {
+  kbX += nx * impact * (kbScale == null ? 0.38 : kbScale);
+  kbZ += nz * impact * (kbScale == null ? 0.38 : kbScale);
+  var rx = cx - px, rz = cz - pz;
+  var fx2 = nx * impact, fz2 = nz * impact;
+  yawVel = clamp(yawVel + (rz * fx2 - rx * fz2) * 0.055, -1.7, 1.7);
+  var f = forwardVec();
+  var rvecX = Math.cos(heading), rvecZ = -Math.sin(heading);
+  rockPitchV += -(fx2 * f.x + fz2 * f.z) * 0.028;
+  rockRollV += (fx2 * rvecX + fz2 * rvecZ) * 0.034;
+}
 function collide() {
   var dims = player.userData.dims || { w: 1.90, l: 4.62 };
   var pHW = dims.w / 2 - 0.06, pHL = dims.l / 2 - 0.08;
   var speed = Math.hypot(vel.x, vel.z);
 
-  /* buildings / walls: slide along the face, never stick inside */
+  /* buildings / walls: bounce off with a clear gap on a square hit,
+     slide along the face on a glancing one, never stick inside */
   var nearBuildings = collidersAt(px, pz);
   for (var i = 0; i < nearBuildings.length; i++) {
     var c = colliders[nearBuildings[i]];
@@ -6014,15 +6344,18 @@ function collide() {
     if (Math.abs(px - cx) > hw + pHL + 1 || Math.abs(pz - cz) > hl + pHL + 1) continue;
     var hit = obbHit(px, pz, heading, pHW, pHL, cx, cz, 0, hw, hl);
     if (!hit) continue;
-    px += hit.nx * hit.depth; pz += hit.nz * hit.depth;
-    var vn = vel.x * hit.nx + vel.z * hit.nz;
+    var vn = (vel.x + kbX) * hit.nx + (vel.z + kbZ) * hit.nz;
+    var gap = vn < -0.5 ? clamp(0.1 + (-vn) * 0.014, 0.12, 0.45) : 0;
+    px += hit.nx * (hit.depth + gap); pz += hit.nz * (hit.depth + gap);
     if (vn < 0) {
       var impact = -vn;
-      vel.x -= hit.nx * vn * 1.18;          /* restitution 0.18 */
-      vel.z -= hit.nz * vn * 1.18;
+      vel.x -= hit.nx * vn * 1.28;          /* restitution 0.28 */
+      vel.z -= hit.nz * vn * 1.28;
       vel.x *= 0.86; vel.z *= 0.86;         /* tangential friction */
-      heading += clamp((hit.nx * Math.cos(heading) - hit.nz * Math.sin(heading)) *
-                       impact * 0.0035, -0.14, 0.14);
+      var contactLatB = hit.nx * Math.cos(heading) - hit.nz * Math.sin(heading);
+      playerImpact(hit.nx, hit.nz, impact,
+        px - hit.nx * pHW + Math.cos(heading) * contactLatB * 0.8,
+        pz - hit.nz * pHW - Math.sin(heading) * contactLatB * 0.8, 0.3);
       if (impact > 3.5)
         impactFX(px - hit.nx * pHW, pz - hit.nz * pHW, impact, true);
     }
@@ -6051,12 +6384,13 @@ function collide() {
     if (d2 > 0.0001) { nlx = -ddx / d; nlz = -ddz / d; depth = pr.r - d; }
     else { nlx = lx > 0 ? -1 : 1; nlz = 0; depth = pr.r + pHW - Math.abs(lx); }
     var nx = rx * nlx + fx * nlz, nz = rz * nlx + fz * nlz;
-    px += nx * depth; pz += nz * depth;
-    var pvn = vel.x * nx + vel.z * nz;
+    var pvn = (vel.x + kbX) * nx + (vel.z + kbZ) * nz;
+    var pgap = pvn < -0.5 ? clamp(0.08 + (-pvn) * 0.012, 0.1, 0.4) : 0;
+    px += nx * (depth + pgap); pz += nz * (depth + pgap);
     if (pvn < 0) {
-      vel.x -= nx * pvn * 1.25; vel.z -= nz * pvn * 1.25;
+      vel.x -= nx * pvn * 1.32; vel.z -= nz * pvn * 1.32;
       vel.x *= 0.8; vel.z *= 0.8;
-      heading += clamp(nlx * -pvn * 0.006, -0.18, 0.18);
+      playerImpact(nx, nz, -pvn, pr.x, pr.z, 0.32);
       if (-pvn > 3) impactFX(pr.x, pr.z, -pvn, true);
     }
   }
@@ -6067,17 +6401,23 @@ function collide() {
     var phit = obbHit(px, pz, heading, pHW, pHL,
                       pc.x, pc.z, pc.angle, pc.dims.w / 2 - 0.05, pc.dims.l / 2 - 0.06);
     if (!phit) continue;
-    px += phit.nx * phit.depth; pz += phit.nz * phit.depth;
-    var qvn = vel.x * phit.nx + vel.z * phit.nz;
+    var qvn = (vel.x + kbX) * phit.nx + (vel.z + kbZ) * phit.nz;
+    var qgap = qvn < -0.5 ? clamp(0.12 + (-qvn) * 0.02, 0.15, 0.6) : 0;
+    px += phit.nx * (phit.depth + qgap); pz += phit.nz * (phit.depth + qgap);
     if (qvn < 0) {
-      vel.x -= phit.nx * qvn * 1.3; vel.z -= phit.nz * qvn * 1.3;
+      vel.x -= phit.nx * qvn * 1.38; vel.z -= phit.nz * qvn * 1.38;
       vel.x *= 0.78; vel.z *= 0.78;
-      heading += clamp((phit.nx * Math.cos(heading) - phit.nz * Math.sin(heading)) *
-                       -qvn * 0.004, -0.16, 0.16);
+      playerImpact(phit.nx, phit.nz, -qvn,
+        (px + pc.x) / 2, (pz + pc.z) / 2, 0.4);
       if (-qvn > 3) impactFX(px - phit.nx, pz - phit.nz, -qvn, true);
     }
   }
-  /* NPC traffic: momentum-ish exchange, NPC reacts */
+  /* NPC traffic: two-body impulse along the contact normal.
+     Both cars rebound apart to a clear gap — positional separation
+     plus knockback/push velocities that decay under tyre scrub —
+     with yaw spin from the contact offset and suspension rock.
+     A brief separation phase stops repeated micro-collisions
+     grinding while the cars are still alongside each other. */
   for (var ti = 0; ti < traffic.length; ti++) {
     var t = traffic[ti];
     if (Math.abs(px - t.x) > 9 || Math.abs(pz - t.z) > 9) continue;
@@ -6085,29 +6425,50 @@ function collide() {
                       t.x, t.z, t.angle, t.dims.w / 2 - 0.05, t.dims.l / 2 - 0.06);
     if (!thit) continue;
     var tfx = -Math.sin(t.angle), tfz = -Math.cos(t.angle);
-    var npcVx = tfx * t.speed, npcVz = tfz * t.speed;
-    /* share the push-out: player takes most, NPC shoved a little */
-    px += thit.nx * thit.depth * 0.72; pz += thit.nz * thit.depth * 0.72;
-    t.x -= thit.nx * thit.depth * 0.28; t.z -= thit.nz * thit.depth * 0.28;
-    var relVn = (vel.x - npcVx) * thit.nx + (vel.z - npcVz) * thit.nz;
+    var npcVx = tfx * t.speed + t.pushX, npcVz = tfz * t.speed + t.pushZ;
+    var relVn = (vel.x + kbX - npcVx) * thit.nx +
+                (vel.z + kbZ - npcVz) * thit.nz;
+    var freshHit = relVn < -0.6 && t.sepTimer <= 0;
+    /* share the push-out plus a separation gap on a fresh impact:
+       gentle nudge = small gap, hard hit = cars thrown apart */
+    var tgap = freshHit ? clamp(0.22 + (-relVn) * 0.036, 0.28, 0.95) : 0;
+    var pushOut = thit.depth + tgap;
+    px += thit.nx * pushOut * 0.58; pz += thit.nz * pushOut * 0.58;
+    t.x -= thit.nx * pushOut * 0.42; t.z -= thit.nz * pushOut * 0.42;
     if (relVn < 0) {
       var impact2 = -relVn;
-      vel.x -= thit.nx * relVn * 1.32;      /* restitution ~0.32 */
-      vel.z -= thit.nz * relVn * 1.32;
-      vel.x *= 0.84; vel.z *= 0.84;
-      /* glancing hits twist the car */
-      var contactLat = (thit.nx * Math.cos(heading) - thit.nz * Math.sin(heading));
-      heading += clamp(contactLat * impact2 * 0.005, -0.22, 0.22);
-      /* NPC: brake hard, swerve away, honk */
-      t.speed *= clamp(1 - impact2 * 0.045, 0.25, 0.92);
-      t.brakeTimer = 1.6;
-      t.swerveVel += (thit.nx * tfz - thit.nz * tfx) * clamp(impact2 * 0.22, 0.6, 3.2);
-      if (t.honkCd <= 0 && impact2 > 2.5) {
-        honk(Math.hypot(px - t.x, pz - t.z));
-        t.honkCd = 2.5;
+      /* restitution: springy at parking speeds, crumpling when fast */
+      var rest = clamp(0.44 - impact2 * 0.007, 0.16, 0.44);
+      var j = (1 + rest) * impact2 / 2;     /* equal-mass impulse */
+      /* player: persistent speed loss + knockback separation */
+      vel.x += thit.nx * j * 0.85; vel.z += thit.nz * j * 0.85;
+      vel.x *= 0.9; vel.z *= 0.9;
+      var contactX = (px + t.x) / 2, contactZ = (pz + t.z) / 2;
+      playerImpact(thit.nx, thit.nz, impact2, contactX, contactZ, 0.44);
+      /* NPC: pushed along the normal (a rear-end shoves it forward,
+         a head-on stops it), spin + rock, then brakes and recovers */
+      t.pushX -= thit.nx * j * 1.32; t.pushZ -= thit.nz * j * 1.32;
+      var npcFwd = (-thit.nx * j) * tfx + (-thit.nz * j) * tfz;
+      t.speed = clamp(t.speed + npcFwd * 0.45, 0, t.cruise + 6);
+      var nrx = contactX - t.x, nrz = contactZ - t.z;
+      t.yawVel = clamp(t.yawVel +
+        (nrz * (-thit.nx * impact2) - nrx * (-thit.nz * impact2)) * 0.05,
+        -1.5, 1.5);
+      t.rockPitchV += -((-thit.nx * impact2) * tfx +
+                         (-thit.nz * impact2) * tfz) * 0.026;
+      t.rockRollV += ((-thit.nx * impact2) * Math.cos(t.angle) +
+                      (-thit.nz * impact2) * -Math.sin(t.angle)) * 0.032;
+      if (freshHit) {
+        t.sepTimer = 0.55;
+        t.brakeTimer = Math.max(t.brakeTimer, impact2 > 8 ? 1.8 : 1.1);
+        t.swerveVel += (thit.nx * tfz - thit.nz * tfx) *
+          clamp(impact2 * 0.16, 0.4, 2.4);
+        if (t.honkCd <= 0 && impact2 > 2.5) {
+          honk(Math.hypot(px - t.x, pz - t.z));
+          t.honkCd = 2.5;
+        }
+        if (impact2 > 2.2) impactFX(contactX, contactZ, impact2, true);
       }
-      if (impact2 > 3)
-        impactFX((px + t.x) / 2, (pz + t.z) / 2, impact2, true);
     }
   }
   px = clamp(px, -BOUND - 6, BOUND + 6);
@@ -6140,7 +6501,8 @@ function stepPlayer(dt) {
   var yawMax = lerp(1.55, 0.62, clamp(Math.abs(vf) / maxSpeed, 0, 1)) * carStats.handling;
   var yaw = steer * yawMax * speedFactor * (input.drift ? 1.45 : 1);
   if (vf < 0) yaw = -yaw;
-  heading += yaw * dt;
+  heading += (yaw + yawVel) * dt;         /* impact spin, decaying */
+  yawVel *= Math.exp(-2.6 * dt);
   f = forwardVec();
   rx = Math.cos(heading); rz = -Math.sin(heading);
 
@@ -6151,12 +6513,21 @@ function stepPlayer(dt) {
   vel.x = f.x * vf + rx * vl;
   vel.z = f.z * vf + rz * vl;
   trip += Math.abs(vf) * dt;
-  var subSteps = clamp(Math.ceil(Math.hypot(vel.x, vel.z) * dt / 0.3), 1, 8);
+  var subSteps = clamp(Math.ceil(
+    Math.hypot(vel.x + kbX, vel.z + kbZ) * dt / 0.3), 1, 8);
   for (var ss = 0; ss < subSteps; ss++) {
-    px += vel.x * dt / subSteps;
-    pz += vel.z * dt / subSteps;
+    px += (vel.x + kbX) * dt / subSteps;
+    pz += (vel.z + kbZ) * dt / subSteps;
     collide();
   }
+  /* knockback scrubs off over ~half a second: long enough for the
+     cars to end up clearly apart, short enough to regain control */
+  kbX *= Math.exp(-2.1 * dt); kbZ *= Math.exp(-2.1 * dt);
+  /* suspension rock springs (impact pitch/roll oscillation) */
+  rockPitchV += (-rockPitch * 95 - rockPitchV * 9.5) * dt;
+  rockPitch += rockPitchV * dt;
+  rockRollV += (-rockRoll * 95 - rockRollV * 9.5) * dt;
+  rockRoll += rockRollV * dt;
   /* collision may have changed velocity: refresh forward speed */
   vf = vel.x * f.x + vel.z * f.z;
   vl = vel.x * rx + vel.z * rz;
@@ -6165,10 +6536,12 @@ function stepPlayer(dt) {
     + Math.sin(elapsed * 31 + 1.3) * 0.004 * speedFactor;
   player.position.set(px, bodyBob, pz);
   player.rotation.y = heading;
-  player.rotation.z = lerp(player.rotation.z, clamp(vl * 0.012, -0.09, 0.09) + steer * speedFactor * 0.02, 1 - Math.exp(-7 * dt));
-  player.rotation.x = lerp(player.rotation.x,
+  baseRoll = lerp(baseRoll, clamp(vl * 0.012, -0.09, 0.09) + steer * speedFactor * 0.02, 1 - Math.exp(-7 * dt));
+  basePitch = lerp(basePitch,
     (input.gas ? -0.016 : 0) + (input.brake && vf > 2 ? 0.026 : 0)
     + clamp(-vf * 0.00012, -0.008, 0.008), 1 - Math.exp(-5 * dt));
+  player.rotation.z = baseRoll + clamp(rockRoll, -0.09, 0.09);
+  player.rotation.x = basePitch + clamp(rockPitch, -0.08, 0.08);
 
   var wheelSpin = vf / carStats.wheelR * dt;
   player.userData.wheels.forEach(function (w, wi) {
@@ -6252,20 +6625,23 @@ function stepTraffic(dt) {
     var diff = desired - t.angle;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    t.angle += clamp(diff, -1.15 * dt, 1.15 * dt);
+    /* steering recovery fights the impact spin back to lane heading */
+    t.angle += clamp(diff, -1.15 * dt, 1.15 * dt) + t.yawVel * dt;
+    t.yawVel *= Math.exp(-2.4 * dt);
+    t.sepTimer = Math.max(0, t.sepTimer - dt);
     var fx = -Math.sin(t.angle), fz = -Math.cos(t.angle);
     var targetSpeed = t.cruise * (Math.abs(diff) > 0.5 ? 0.45 : 1);
 
-    /* red lights: stop at the line for your axis (phase 0/1 = N-S,
-       2/3 = E-W; amber counts as stop unless already committed) */
+    /* red lights: stop at the stop line for your axis (amber counts
+       as stop unless already committed past the crosswalk). The
+       stop point sits so the nose halts just before the painted
+       line, clear of the crosswalk. */
     if (t.phase === "entry" && t.ix !== undefined) {
-      var nsAxis = t.dz !== 0;
-      var red = nsAxis ? tlPhase >= 2 : tlPhase < 2;
-      var amber = tlPhase === 1 || tlPhase === 3;
-      if (red || amber) {
-        var stopX = t.ix - t.dx * 11.5, stopZ = t.iz - t.dz * 11.5;
+      var sig = tlState(t.dz !== 0 ? "ns" : "ew", tlPhase);
+      if (sig !== "green") {
+        var stopX = t.ix - t.dx * 20.0, stopZ = t.iz - t.dz * 20.0;
         var s = (stopX - t.x) * t.dx + (stopZ - t.z) * t.dz;
-        if (s > -1 && s < 30 && !(amber && s < 7))
+        if (s > -1 && s < 34 && !(sig === "amber" && s < 7))
           targetSpeed = Math.min(targetSpeed, clamp((s - 2.2) * 0.5, 0, t.cruise));
       }
     }
@@ -6285,6 +6661,16 @@ function stepTraffic(dt) {
       if (odx * odx + odz * odz < 30.25)
         targetSpeed = Math.min(targetSpeed, o.speed * 0.85);
     });
+    /* yield to pedestrians on the crosswalk ahead */
+    for (var cxi = 0; cxi < crossers.length; cxi++) {
+      var cr = crossers[cxi];
+      if (cr.state !== "cross") continue;
+      var cdx = cr.obj.position.x - aheadX, cdz = cr.obj.position.z - aheadZ;
+      if (cdx * cdx + cdz * cdz < 20.25) {
+        targetSpeed = Math.min(targetSpeed, 1.2);
+        break;
+      }
+    }
     if (t.brakeTimer > 0) { t.brakeTimer -= dt; targetSpeed = Math.min(targetSpeed, 1.5); }
     t.honkCd = Math.max(0, t.honkCd - dt);
     var prevSpeed = t.speed;
@@ -6293,8 +6679,15 @@ function stepTraffic(dt) {
     t.swerveVel += (-t.swerve * 6 - t.swerveVel * 3.2) * dt;
     t.swerve = clamp(t.swerve + t.swerveVel * dt, -2.6, 2.6);
     var latX = Math.cos(t.angle), latZ = -Math.sin(t.angle);
-    t.x += fx * t.speed * dt + latX * t.swerveVel * dt;
-    t.z += fz * t.speed * dt + latZ * t.swerveVel * dt;
+    /* impact push slides the car apart, scrubbing off over ~0.6 s;
+       the lane spring (swerve) then recovers it to its lane */
+    t.x += fx * t.speed * dt + latX * t.swerveVel * dt + t.pushX * dt;
+    t.z += fz * t.speed * dt + latZ * t.swerveVel * dt + t.pushZ * dt;
+    t.pushX *= Math.exp(-1.9 * dt); t.pushZ *= Math.exp(-1.9 * dt);
+    t.rockPitchV += (-t.rockPitch * 95 - t.rockPitchV * 9.5) * dt;
+    t.rockPitch += t.rockPitchV * dt;
+    t.rockRollV += (-t.rockRoll * 95 - t.rockRollV * 9.5) * dt;
+    t.rockRoll += t.rockRollV * dt;
     /* never end up inside a building after a shove */
     var nearC = collidersAt(t.x, t.z);
     for (var ci = 0; ci < nearC.length; ci++) {
@@ -6311,6 +6704,7 @@ function stepTraffic(dt) {
     /* recycle far-away cars to a street near the player for density */
     var distPlayer = Math.hypot(t.x - px, t.z - pz);
     if (distPlayer > 185) {
+      disposeHero(t);
       var road = nearestRoad(px + rand(-70, 70));
       var along = clamp(pz + rand(-95, 95), -BOUND + 16, BOUND - 16);
       var dir2 = Math.random() < 0.5 ? 1 : -1;
@@ -6319,26 +6713,34 @@ function stepTraffic(dt) {
       t.x = st.x; t.z = st.z;
       t.angle = Math.atan2(0, -dir2);
       t.swerve = 0; t.swerveVel = 0;
+      t.pushX = 0; t.pushZ = 0; t.yawVel = 0; t.sepTimer = 0;
       nextTarget(t, false);
       distPlayer = Math.hypot(t.x - px, t.z - pz);
     }
     t.obj.position.set(t.x, 0, t.z);
     t.obj.rotation.y = t.angle;
-    t.obj.rotation.z = lerp(t.obj.rotation.z,
+    t.baseRoll = lerp(t.baseRoll,
       clamp(diff * t.speed * 0.005, -0.045, 0.045), 1 - Math.exp(-4 * dt));
-    t.obj.rotation.x = lerp(t.obj.rotation.x,
+    t.basePitch = lerp(t.basePitch,
       clamp((targetSpeed - t.speed) * 0.004, -0.02, 0.02), 1 - Math.exp(-4 * dt));
-    /* distance LOD with smooth crossfade band (52-78 m) + hysteresis;
-       far NPCs hide entirely beyond the quality-tier range */
+    t.obj.rotation.z = t.baseRoll + clamp(t.rockRoll, -0.09, 0.09);
+    t.obj.rotation.x = t.basePitch + clamp(t.rockPitch, -0.08, 0.08);
+    /* distance LOD: full-detail hero beside the player, NPC near
+       template to 60 m, smooth crossfade 60-88 m, far beyond.
+       Inside 40 m the blend snaps fully opaque — a semi-transparent
+       crossfade at close range reads as blur/ghosting, and the old
+       slow blend could still be mid-fade when a car pulled alongside. */
     var lodDist = qualityLevel >= 2 ? 95 : qualityLevel === 1 ? 135 : 205;
     t.obj.visible = distPlayer < lodDist;
     if (!t.obj.visible) return;
     var ud = t.obj.userData;
-    if (ud.far) {
-      var targetK = clamp((distPlayer - 52) / 26, 0, 1);
-      /* hysteresis: hold the current blend inside the band edges */
-      if (Math.abs(targetK - ud.lodK) > 0.02 || (targetK > 0 && targetK < 1))
-        ud.lodK += (targetK - ud.lodK) * Math.min(1, dt * 3.5);
+    updateHero(t, distPlayer);
+    if (ud.far && !ud.heroActive) {
+      var targetK = clamp((distPlayer - 60) / 28, 0, 1);
+      if (distPlayer < 40) ud.lodK = 0;
+      else if (distPlayer > 96) ud.lodK = 1;
+      else if (Math.abs(targetK - ud.lodK) > 0.02 || (targetK > 0 && targetK < 1))
+        ud.lodK += (targetK - ud.lodK) * Math.min(1, dt * 5);
       var k = ud.lodK;
       ud.near.visible = k < 0.985;
       ud.far.visible = k > 0.015;
@@ -6359,6 +6761,10 @@ function stepTraffic(dt) {
       ud.farWheels.forEach(function (w) { w.userData.spin.rotation.x -= ws; });
       ud.farFrontWheels.forEach(function (w) { w.rotation.y = clamp(diff, -0.5, 0.5); });
     }
+    if (ud.heroActive && ud.hero) {
+      ud.hero.userData.wheels.forEach(function (w) { w.userData.spin.rotation.x -= ws; });
+      ud.hero.userData.frontWheels.forEach(function (w) { w.rotation.y = clamp(diff, -0.5, 0.5); });
+    }
     /* brake lights flare while decelerating */
     var braking = (prevSpeed - t.speed) / Math.max(dt, 0.001) > 1.2 || t.brakeTimer > 0;
     t.brakeGlow += ((braking ? 1 : 0) - t.brakeGlow) * Math.min(1, dt * 10);
@@ -6369,7 +6775,8 @@ function stepTraffic(dt) {
         -fx * 2.6, rand(0.8, 2.4), -fz * 2.6, rand(0.4, 0.8));
     }
   });
-  /* NPC vs NPC light contact: push apart, both brake */
+  /* NPC vs NPC contact: impulse apart to a clear gap, both brake,
+     spin a little, then recover to their lanes */
   for (var i = 0; i < traffic.length; i++) {
     for (var j = i + 1; j < traffic.length; j++) {
       var a = traffic[i], b = traffic[j];
@@ -6377,11 +6784,42 @@ function stepTraffic(dt) {
       var hit = obbHit(a.x, a.z, a.angle, a.dims.w / 2 - 0.05, a.dims.l / 2 - 0.06,
                        b.x, b.z, b.angle, b.dims.w / 2 - 0.05, b.dims.l / 2 - 0.06);
       if (!hit) continue;
-      a.x += hit.nx * hit.depth * 0.5; a.z += hit.nz * hit.depth * 0.5;
-      b.x -= hit.nx * hit.depth * 0.5; b.z -= hit.nz * hit.depth * 0.5;
-      a.speed *= 0.72; b.speed *= 0.72;
-      a.brakeTimer = Math.max(a.brakeTimer, 0.7);
-      b.brakeTimer = Math.max(b.brakeTimer, 0.7);
+      var aVx = -Math.sin(a.angle) * a.speed + a.pushX;
+      var aVz = -Math.cos(a.angle) * a.speed + a.pushZ;
+      var bVx = -Math.sin(b.angle) * b.speed + b.pushX;
+      var bVz = -Math.cos(b.angle) * b.speed + b.pushZ;
+      var relVn2 = (aVx - bVx) * hit.nx + (aVz - bVz) * hit.nz;
+      var fresh2 = relVn2 < -0.6 && a.sepTimer <= 0 && b.sepTimer <= 0;
+      var gap2 = fresh2 ? clamp(0.22 + (-relVn2) * 0.036, 0.28, 0.9) : 0;
+      var out2 = hit.depth + gap2;
+      a.x += hit.nx * out2 * 0.5; a.z += hit.nz * out2 * 0.5;
+      b.x -= hit.nx * out2 * 0.5; b.z -= hit.nz * out2 * 0.5;
+      if (relVn2 < 0) {
+        var imp2 = -relVn2;
+        var j2 = (1 + clamp(0.44 - imp2 * 0.007, 0.16, 0.44)) * imp2 / 2;
+        a.pushX += hit.nx * j2 * 1.15; a.pushZ += hit.nz * j2 * 1.15;
+        b.pushX -= hit.nx * j2 * 1.15; b.pushZ -= hit.nz * j2 * 1.15;
+        a.speed = clamp(a.speed * 0.82 +
+          (hit.nx * j2 * -Math.sin(a.angle) + hit.nz * j2 * -Math.cos(a.angle)) * 0.4,
+          0, a.cruise + 6);
+        b.speed = clamp(b.speed * 0.82 +
+          (-hit.nx * j2 * -Math.sin(b.angle) - hit.nz * j2 * -Math.cos(b.angle)) * 0.4,
+          0, b.cruise + 6);
+        var ccx = (a.x + b.x) / 2, ccz = (a.z + b.z) / 2;
+        a.yawVel = clamp(a.yawVel +
+          ((ccz - a.z) * hit.nx * imp2 - (ccx - a.x) * hit.nz * imp2) * 0.05, -1.5, 1.5);
+        b.yawVel = clamp(b.yawVel +
+          ((ccz - b.z) * -hit.nx * imp2 - (ccx - b.x) * -hit.nz * imp2) * 0.05, -1.5, 1.5);
+        a.rockRollV += (hit.nx * Math.cos(a.angle) - hit.nz * Math.sin(a.angle)) * imp2 * 0.03;
+        b.rockRollV += (-hit.nx * Math.cos(b.angle) + hit.nz * Math.sin(b.angle)) * imp2 * 0.03;
+        if (fresh2) {
+          a.sepTimer = b.sepTimer = 0.55;
+          a.brakeTimer = Math.max(a.brakeTimer, 1.0);
+          b.brakeTimer = Math.max(b.brakeTimer, 1.0);
+          if (imp2 > 3 && Math.hypot(a.x - px, a.z - pz) < 45)
+            impactFX(ccx, ccz, imp2 * 0.7, false);
+        }
+      }
     }
   }
 }
@@ -6452,6 +6890,84 @@ function stepPedestrians(dt, time) {
     w.obj.userData.head.rotation.y = Math.sin(time * 0.7 + w.phase) * 0.35;
     w.obj.userData.body.rotation.x = 0.06;
     w.obj.rotation.z = Math.sin(time * 6.5 + w.phase) * 0.035;
+  });
+}
+
+/* Crossing pedestrians: wait at the curb, cross on the walk figure
+   (parallel traffic green), never start on the flashing figure,
+   finish if caught mid-crossing. They use the zebra crosswalks. */
+var crossers = [];
+(function spawnCrossers() {
+  var spots = [
+    { ix: 0, iz: 0, axis: "ew", side: 1 }, { ix: 0, iz: 0, axis: "ns", side: -1 },
+    { ix: 0, iz: -76, axis: "ew", side: -1 }, { ix: -76, iz: 0, axis: "ns", side: 1 },
+    { ix: 76, iz: 0, axis: "ew", side: 1 }, { ix: 0, iz: 76, axis: "ns", side: 1 },
+    { ix: -76, iz: -76, axis: "ew", side: 1 }, { ix: 76, iz: -76, axis: "ns", side: -1 }
+  ];
+  var n = lowPower ? 4 : spots.length;
+  for (var i = 0; i < n; i++) {
+    var s = spots[i];
+    var obj = makePedestrian();
+    scene.add(obj);
+    crossers.push({ obj: obj, ix: s.ix, iz: s.iz, axis: s.axis, side: s.side,
+      pos: -11.5, dir: 1, state: "wait", speed: rand(1.25, 1.55),
+      phase: rand(0, 6), hop: 0, dodgeX: 0, dodgeZ: 0 });
+  }
+})();
+function stepCrossers(dt, time) {
+  var playerSpeed = Math.hypot(vel.x, vel.z);
+  crossers.forEach(function (c) {
+    var walk = tlState(c.axis, tlPhase) === "green";
+    if (c.state === "wait" && walk) c.state = "cross";
+    var moving = c.state === "cross";
+    if (moving) {
+      c.pos += c.dir * c.speed * dt;
+      if ((c.dir > 0 && c.pos >= 11.5) || (c.dir < 0 && c.pos <= -11.5)) {
+        c.pos = clamp(c.pos, -11.5, 11.5);
+        c.dir = -c.dir;
+        c.state = "wait";
+        moving = false;
+      }
+    }
+    /* world position: axis "ew" walks east-west across the N-S road
+       on the crosswalk at iz + side*12.4, and vice versa */
+    var wx = c.axis === "ew" ? c.ix + c.pos : c.ix + c.side * 12.4;
+    var wz = c.axis === "ew" ? c.iz + c.side * 12.4 : c.iz + c.pos;
+    var dirx = c.axis === "ew" ? c.dir : 0;
+    var dirz = c.axis === "ew" ? 0 : c.dir;
+    /* dodge the player like the sidewalk walkers */
+    var pdx = wx - px, pdz = wz - pz;
+    var pd = Math.hypot(pdx, pdz);
+    if (pd < 7 && playerSpeed > 6) {
+      var away = 1 / Math.max(pd, 0.1);
+      c.dodgeX = clamp(c.dodgeX + pdx * away * dt * 13, -2.4, 2.4);
+      c.dodgeZ = clamp(c.dodgeZ + pdz * away * dt * 13, -2.4, 2.4);
+      if (pd < 4.2) c.hop = 0.45;
+    } else {
+      c.dodgeX *= Math.exp(-2.2 * dt);
+      c.dodgeZ *= Math.exp(-2.2 * dt);
+    }
+    c.hop = Math.max(0, c.hop - dt);
+    var hopY = c.hop > 0 ? Math.sin((0.45 - c.hop) / 0.45 * Math.PI) * 0.42 : 0;
+    var bob = moving ? Math.abs(Math.sin(time * 6.5 + c.phase)) * 0.045 : 0;
+    c.obj.position.set(wx + c.dodgeX, 0.22 + bob + hopY, wz + c.dodgeZ);
+    c.obj.rotation.y = Math.atan2(dirx, dirz);
+    var swing = moving ? Math.sin(time * 6.5 + c.phase) * 0.55 : 0;
+    var ud = c.obj.userData;
+    ud.legs[0].rotation.x = swing;
+    ud.legs[1].rotation.x = -swing;
+    ud.arms[0].rotation.x = -swing * 0.75;
+    var umbK = rainFade;
+    ud.arms[1].rotation.z = lerp(-0.12, -0.85, umbK);
+    ud.arms[1].rotation.x = lerp(swing * 0.75, -0.35, umbK);
+    var foldK = lerp(0.14, 1, umbK);
+    ud.canopy.scale.set(foldK, lerp(1.7, 1, umbK), foldK);
+    ud.canopy.position.set(lerp(0.33, 0.48, umbK), lerp(1.52, 2.18, umbK), 0.05);
+    ud.canopy.rotation.z = lerp(0.42, 0.12, umbK);
+    ud.shaft.position.set(lerp(0.30, 0.42, umbK), lerp(1.32, 1.78, umbK), 0.05);
+    ud.shaft.rotation.z = lerp(0.42, 0.12, umbK);
+    var camDx = wx - camera.position.x, camDz = wz - camera.position.z;
+    c.obj.visible = camDx * camDx + camDz * camDz < 11025;
   });
 }
 
@@ -6698,15 +7214,19 @@ function animate() {
   }
   frameCount++;
   processSpawnJob();
+  processHeroJob();
   stepTraffic(dt);
   stepPedestrians(dt, elapsed);
+  stepCrossers(dt, elapsed);
   updateSectorVisibility();
   if (frameCount % 20 === 0) {
     /* parked cars: distance visibility (they were always drawn) */
     for (var pki = 0; pki < parkedCars.length; pki++) {
       var pk = parkedCars[pki];
       var pkDx = pk.x - px, pkDz = pk.z - pz;
-      pk.obj.visible = pkDx * pkDx + pkDz * pkDz < 36100;
+      var pkD2 = pkDx * pkDx + pkDz * pkDz;
+      pk.obj.visible = pkD2 < 36100;
+      if (pk.def) updateHero(pk, Math.sqrt(pkD2));
     }
   }
   updateSpray(dt);
@@ -6738,13 +7258,18 @@ function animate() {
   /* waterfall scroll */
   waterfallMats.forEach(function (m) { m.map.offset.y -= dt * 0.85; });
 
-  /* traffic light cycle */
+  /* traffic light cycle: green -> amber -> all-red clearance,
+     per axis, cross traffic always opposite */
   tlTimer += dt;
-  var phaseDur = [7, 1.6, 7, 1.6][tlPhase];
+  var phaseDur = [7, 1.6, 0.9, 7, 1.6, 0.9][tlPhase];
   if (tlTimer > phaseDur) {
-    tlTimer = 0; tlPhase = (tlPhase + 1) % 4;
+    tlTimer = 0; tlPhase = (tlPhase + 1) % 6;
     setTrafficPhase(tlPhase);
   }
+  /* flashing walk figure while parallel traffic is on amber */
+  if (pedFlashAxis)
+    pedMats[pedFlashAxis].walk.emissiveIntensity =
+      (elapsed % 0.9) < 0.5 ? 2.2 : 0.07;
 
   updateCamera(dt, vf);
   if (garageOpen) {
@@ -6828,6 +7353,14 @@ function animate() {
       get wetFade() { return wetFade; },
       get clearFade() { return clearFade; },
       toggleRain: toggleRain,
+      get tlPhase() { return tlPhase; },
+      set tlPhase(v) { tlPhase = v; tlTimer = 0; setTrafficPhase(v); },
+      tlState: tlState,
+      get heroActiveCount() { return heroActiveCount; },
+      get kb() { return { x: kbX, z: kbZ }; },
+      get yawVel() { return yawVel; },
+      stepPlayer: stepPlayer, stepTraffic: stepTraffic, collide: collide,
+      crossers: crossers,
       carDefs: CAR_DEFS,
       loadCarTemplate: loadCarTemplate,
       buildCarInstance: buildCarInstance,
@@ -6880,10 +7413,15 @@ function animate() {
       var prCap = qualityLevel === 0 ? basePR
                 : qualityLevel === 1 ? Math.min(basePR, 1.2) : 1;
       var prFloor = Math.max(0.72, basePR * 0.62);
-      if (frameEma > 19.5 && dynPR > prFloor + 0.001) {
+      /* Recovery threshold must sit above a 60 Hz vsync frame
+         (16.7 ms): the old 13.5 ms bar was unreachable on a 60 Hz
+         display, so once resolution dropped in a dense street it
+         never came back and the whole scene stayed soft, even at
+         a standstill beside another car. */
+      if (frameEma > 20.5 && dynPR > prFloor + 0.001) {
         applyPixelRatio(Math.max(prFloor, dynPR - 0.08));
-      } else if (frameEma < 13.5 && dynPR < prCap - 0.001) {
-        applyPixelRatio(Math.min(prCap, dynPR + 0.06));
+      } else if (frameEma < 17.6 && dynPR < prCap - 0.001) {
+        applyPixelRatio(Math.min(prCap, dynPR + (Math.abs(vf) < 0.5 ? 0.12 : 0.08)));
       }
     }
   }
