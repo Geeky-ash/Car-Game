@@ -364,6 +364,7 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.shadowMap.autoUpdate = false;
+renderer.info.autoReset = false;   /* stats accumulate across shadow/mirror/composer passes */
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 if ("outputColorSpace" in renderer) renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -482,8 +483,8 @@ try {
       " vec3 col = texture2D(tDiffuse, vUv).rgb;",
       " if (uBlur > 0.0001) {",
       "   vec3 acc = col; float wsum = 1.0;",
-      "   for (int i = 1; i <= 8; i++) {",
-      "     float f = float(i) / 8.0;",
+      "   for (int i = 1; i <= 6; i++) {",
+      "     float f = float(i) / 6.0;",
       "     float w = 1.0 - f * 0.55;",
       "     acc += texture2D(tDiffuse, vUv - dir * uBlur * f * (0.35 + edge)).rgb * w;",
       "     wsum += w; }",
@@ -507,8 +508,8 @@ var moon = new THREE.DirectionalLight(0xdfe7f2, 1.12);
 moon.position.set(-60, 90, -40);
 moon.castShadow = !lowPower;
 moon.shadow.mapSize.set(isMobile ? 768 : 1024, isMobile ? 768 : 1024);
-moon.shadow.camera.left = -55; moon.shadow.camera.right = 55;
-moon.shadow.camera.top = 55; moon.shadow.camera.bottom = -55;
+moon.shadow.camera.left = -48; moon.shadow.camera.right = 48;
+moon.shadow.camera.top = 48; moon.shadow.camera.bottom = -48;
 moon.shadow.camera.near = 10; moon.shadow.camera.far = 260;
 moon.shadow.bias = -0.0008;
 moon.shadow.normalBias = 0.025;
@@ -527,7 +528,7 @@ function canvasTex(w, h, draw) {
   var c = document.createElement("canvas"); c.width = w; c.height = h;
   draw(c.getContext("2d"), w, h);
   var t = new THREE.CanvasTexture(c);
-  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   if ("colorSpace" in t) t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
@@ -537,12 +538,115 @@ var glowTex = canvasTex(128, 128, function (g) {
   gr.addColorStop(1, "rgba(255,255,255,0)");
   g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
 });
-function glowSprite(color, scale, opacity) {
+function glowSprite(color, scale, opacity, isStatic) {
+  if (isStatic) {
+    /* Static glows (streetlights, beacons, lanterns, vending) are
+       collected and drawn as a few instanced billboard chunks instead
+       of one Sprite draw call each — inside the city both street
+       walls are lined with them, and sprites were ~150 draw calls
+       plus a transparent sort every frame. Same texture, same
+       additive falloff, same fog. */
+    var dummy = new THREE.Object3D();
+    dummy.userData.glow = { color: color, scale: scale,
+                            opacity: opacity == null ? 0.7 : opacity };
+    staticGlows.push(dummy);
+    return dummy;
+  }
   var s = new THREE.Sprite(new THREE.SpriteMaterial({
     map: glowTex, color: color, transparent: true,
     opacity: opacity == null ? 0.7 : opacity, depthWrite: false,
     blending: THREE.AdditiveBlending }));
   s.scale.set(scale, scale, 1); return s;
+}
+var staticGlows = [];
+var glowBillboardMat = null;
+function buildStaticGlows() {
+  if (!staticGlows.length) return;
+  scene.updateMatrixWorld(true);
+  var items = [];
+  var wp = new THREE.Vector3();
+  staticGlows.forEach(function (d) {
+    d.getWorldPosition(wp);
+    items.push({ x: wp.x, y: wp.y, z: wp.z, color: d.userData.glow.color,
+                 scale: d.userData.glow.scale, opacity: d.userData.glow.opacity });
+    if (d.parent) d.parent.remove(d);
+  });
+  staticGlows = [];
+  if (!glowBillboardMat) {
+    glowBillboardMat = new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog,
+        { uMap: { value: null } }]),
+      transparent: true, depthWrite: false, depthTest: true,
+      blending: THREE.AdditiveBlending, fog: true,
+      vertexShader: [
+        "#include <fog_pars_vertex>",
+        "attribute vec3 aPos; attribute vec4 aCol; attribute float aScale;",
+        "varying vec2 vUv; varying vec4 vCol;",
+        "void main(){",
+        " vUv = position.xy + 0.5; vCol = aCol;",
+        " vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);",
+        " vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);",
+        " vec3 world = aPos + (right * position.x + up * position.y) * aScale;",
+        " vec4 mvPosition = viewMatrix * vec4(world, 1.0);",
+        " gl_Position = projectionMatrix * mvPosition;",
+        " #include <fog_vertex>",
+        "}"
+      ].join("\n"),
+      fragmentShader: [
+        "#include <fog_pars_fragment>",
+        "uniform sampler2D uMap;",
+        "varying vec2 vUv; varying vec4 vCol;",
+        "void main(){",
+        " vec4 tex = texture2D(uMap, vUv);",
+        " gl_FragColor = vec4(vCol.rgb, tex.a * vCol.a);",
+        " #include <fog_fragment>",
+        "}"
+      ].join("\n")
+    });
+    glowBillboardMat.uniforms.uMap.value = glowTex;
+  }
+  /* large glows were reflected in the wet road (sprite scale > 5);
+     keep that split so the mirror loses nothing */
+  [false, true].forEach(function (reflect) {
+    var list = items.filter(function (it) { return (it.scale > 5) === reflect; });
+    if (!list.length) return;
+    var groups = {};
+    list.forEach(function (it) {
+      var k = sectorKey(it.x, it.z, 152);
+      (groups[k] = groups[k] || []).push(it);
+    });
+    Object.keys(groups).forEach(function (k) {
+      var g = groups[k];
+      var geo = new THREE.InstancedBufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+        -0.5, -0.5, 0,  0.5, -0.5, 0,  0.5, 0.5, 0,  -0.5, 0.5, 0 ]), 3));
+      geo.setIndex([0, 1, 2, 0, 2, 3]);
+      var pos = new Float32Array(g.length * 3);
+      var col = new Float32Array(g.length * 4);
+      var scl = new Float32Array(g.length);
+      var c = new THREE.Color();
+      g.forEach(function (it, i) {
+        pos[i * 3] = it.x; pos[i * 3 + 1] = it.y; pos[i * 3 + 2] = it.z;
+        c.setHex(it.color);
+        col[i * 4] = c.r; col[i * 4 + 1] = c.g; col[i * 4 + 2] = c.b;
+        col[i * 4 + 3] = it.opacity;
+        scl[i] = it.scale;
+      });
+      geo.setAttribute("aPos", new THREE.InstancedBufferAttribute(pos, 3));
+      geo.setAttribute("aCol", new THREE.InstancedBufferAttribute(col, 4));
+      geo.setAttribute("aScale", new THREE.InstancedBufferAttribute(scl, 1));
+      geo.instanceCount = g.length;
+      geo.boundingSphere = new THREE.Sphere();
+      var ctr = sectorCenter(k, 152);
+      geo.boundingSphere.center.set(ctr.x, 8, ctr.z);
+      geo.boundingSphere.radius = 152 * 0.75 + 14;
+      var mesh = new THREE.Mesh(geo, glowBillboardMat); mesh.name = "staticGlow";
+      mesh.renderOrder = 6;
+      mesh.frustumCulled = true;
+      if (reflect) mesh.layers.enable(1);
+      registerChunk(mesh, k, 3, reflect, false, 152);   /* beacons stay lit to the fog */
+    });
+  });
 }
 /* Vertical gradient streak = neon reflection smeared on wet asphalt */
 var streakTex = canvasTex(64, 256, function (g, w, h) {
@@ -564,30 +668,53 @@ var streakTex = canvasTex(64, 256, function (g, w, h) {
 var instQueues = {};
 var unitBoxGeo = null, unitPlaneGeo = null;
 /* ---- Sector chunking: frustum + occlusion culling ----
-   The city is divided into 152 m sectors. Every instanced prop type
-   is split into per-sector InstancedMeshes with correct bounding
-   spheres, so three.js frustum-culls whole blocks off-screen.
-   A periodic visibility pass adds distance LOD (detail chunks fade
-   out first, with hysteresis) and software occlusion: sectors whose
+   The city is divided into 76 m sectors aligned with the block grid
+   (one block plus its surrounding road halves per sector). The old
+   152 m sectors spanned two blocks each way, so their bounding
+   spheres covered most of the view and frustum culling barely fired
+   inside the city — both facades, the cross streets behind them and
+   the next block row were drawn (and mirrored, and shadow-cast)
+   every frame. At 76 m, whole blocks behind the first building row
+   cull cleanly. Every instanced prop type is split into per-sector
+   InstancedMeshes with correct bounding spheres; a staggered
+   visibility pass adds distance LOD (detail chunks first, with
+   hysteresis) and software occlusion for low detail: sectors whose
    sample points are all blocked by building rows from the camera
-   are hidden until they reappear. */
+   are hidden until they reappear. Tall/skyline content (buildings,
+   signs, trees) is never occlusion-hidden, only frustum/distance
+   culled, so nothing pops above the rooflines. */
 var sectorChunks = [];
-var buildingMeshes = [];
-var SECTOR = 152;
-function sectorKey(x, z) {
-  return Math.floor((x + 228) / SECTOR) + "," + Math.floor((z + 228) / SECTOR);
+var SECTOR = 76;
+/* Hybrid sector sizes by tier: skyline content (signs, shopfronts,
+   buildings) chunks at 152 m — it is visible across the city anyway,
+   and splitting ~70 sign/shop materials into 76 m sectors tripled
+   the chunk count. Mid props chunk at 114 m, small detail at 76 m
+   where occlusion/distance culling actually fires. */
+function sectorKey(x, z, size) {
+  size = size || SECTOR;
+  return Math.floor((x + 190) / size) + "," + Math.floor((z + 190) / size);
 }
-function sectorCenter(key) {
+function sectorCenter(key, size) {
+  size = size || SECTOR;
   var parts = key.split(",");
-  return { x: (+parts[0]) * SECTOR - 228 + SECTOR / 2,
-           z: (+parts[1]) * SECTOR - 228 + SECTOR / 2 };
+  return { x: (+parts[0]) * size - 190 + size / 2,
+           z: (+parts[1]) * size - 190 + size / 2 };
 }
-var DETAIL_KEYS = /^(acUnit|balcony|balconyRail|balconySideRail|balconyPlanter|shopMullion|junctionBox|conduit|antenna|antennaBar|hvac|bulkhead|roofTank|roofTankRoof|tankLeg|entryDoor|entryCanopy|canopyBracket|drain|manhole|signBracket|ucross)/;
-function registerChunk(inst, key, tier, reflect) {
-  var c = sectorCenter(key);
+var DETAIL_KEYS = /^(acUnit|roofAC|balcony|balconyRail|balconySideRail|balconyPlanter|shopMullion|junctionBox|conduit|antenna|antennaBar|hvac|bulkhead|roofTank|roofTankRoof|tankLeg|entryDoor|entryCanopy|canopyBracket|drain|manhole|signBracket|ucross)/;
+/* skyline content stays visible to the fog; the rest LODs by tier */
+var TIER0_KEYS = /^(sign(?!House|Bracket)|shop(?![A-Z])|edge|slHead|tlLamp|slab)/;
+var CAST_KEYS = /^(vend|roofCone|barrierBar|gantryPole|rock)/;
+function registerChunk(inst, key, tier, reflect, occlude, size) {
+  size = size || SECTOR;
+  var c = sectorCenter(key, size);
   inst.frustumCulled = true;
+  /* static chunk: skip per-pass matrix recomposition (the scene
+     graph is walked for shadow, mirror and main renders) */
+  inst.matrixAutoUpdate = false;
+  inst.updateMatrix();
   if (inst.computeBoundingSphere) inst.computeBoundingSphere();
-  inst.userData.sector = { cx: c.x, cz: c.z, tier: tier, occ: 0, shown: true };
+  inst.userData.sector = { cx: c.x, cz: c.z, tier: tier, occ: 0, shown: true,
+                           occlude: !!occlude, size: size };
   inst.userData.reflect = !!reflect;
   if (!reflect) inst.userData.noReflect = true;
   sectorChunks.push(inst);
@@ -599,7 +726,7 @@ function chunkedInstanced(geo, mat, items, setMatrix, opts) {
   opts = opts || {};
   var groups = {};
   items.forEach(function (item) {
-    var k = sectorKey(item.x, item.z);
+    var k = sectorKey(item.x, item.z, opts.size);
     (groups[k] = groups[k] || []).push(item);
   });
   var dummy = new THREE.Object3D();
@@ -607,44 +734,127 @@ function chunkedInstanced(geo, mat, items, setMatrix, opts) {
   Object.keys(groups).forEach(function (k) {
     var list = groups[k];
     var inst = new THREE.InstancedMesh(geo, mat, list.length);
+    inst.name = opts.name || "chunk";
     list.forEach(function (item, i) {
       setMatrix(dummy, item, i);
       dummy.updateMatrix();
       inst.setMatrixAt(i, dummy.matrix);
       if (opts.setColor) inst.setColorAt(i, opts.setColor(item));
     });
+    if (opts.signAtlas) {
+      var uvRect = new Float32Array(list.length * 4);
+      var signEm = new Float32Array(list.length * 2);
+      list.forEach(function (item, i) {
+        uvRect.set(item.uvRect, i * 4);
+        signEm[i * 2] = item.signEm; signEm[i * 2 + 1] = item.signFlicker;
+      });
+      inst.geometry = geo.clone();
+      inst.geometry.setAttribute("aUvRect",
+        new THREE.InstancedBufferAttribute(uvRect, 4));
+      inst.geometry.setAttribute("aSignEm",
+        new THREE.InstancedBufferAttribute(signEm, 2));
+    }
     inst.receiveShadow = opts.receiveShadow !== false;
     inst.castShadow = !!opts.castShadow;
     if (opts.renderOrder) inst.renderOrder = opts.renderOrder;
-    registerChunk(inst, k, opts.tier || 1, opts.reflect);
+    registerChunk(inst, k, opts.tier || 1, opts.reflect, opts.occlude, opts.size);
   });
 }
 function queueInst(key, geo, mat, x, y, z, ry, sx, sy, sz, rx, rz) {
   if (!instQueues[key]) instQueues[key] = { geo: geo, mat: mat, list: [] };
-  instQueues[key].list.push({ x: x, y: y, z: z, ry: ry || 0,
+  var item = { x: x, y: y, z: z, ry: ry || 0,
     sx: sx == null ? 1 : sx, sy: sy == null ? 1 : sy, sz: sz == null ? 1 : sz,
-    rx: rx || 0, rz: rz || 0 });
+    rx: rx || 0, rz: rz || 0 };
+  instQueues[key].list.push(item);
+  return item;
 }
 function buildInstQueues() {
-  /* merge queues sharing geometry+material+tier before sectoring */
+  /* Merge queues sharing geometry+material before sectoring — the
+     cornice/pipe/frame materials each served a dozen prop types,
+     and every type x sector was its own draw call. Plain materials
+     differing only by colour (awnings) merge too, via instance
+     colour. Tier takes the most-visible member, occlusion only
+     when every member is occludable. */
   var merged = {};
   Object.keys(instQueues).forEach(function (key) {
     var q = instQueues[key];
-    var tier = DETAIL_KEYS.test(key) ? 2 : 1;
-    var reflect = /^(sign|shop|edge|slHead|tlLamp)/.test(key);
-    var mk = q.geo.uuid + "|" + q.mat.uuid + "|" + tier + "|" + reflect;
-    if (!merged[mk]) merged[mk] = { geo: q.geo, mat: q.mat, tier: tier, reflect: reflect, list: [] };
-    merged[mk].list.push.apply(merged[mk].list, q.list);
+    var tier = DETAIL_KEYS.test(key) ? 2 : TIER0_KEYS.test(key) ? 0 : 1;
+    /* the mirror only needs what can appear in standing water:
+       sign faces, shopfronts, neon edges and lamp heads — not the
+       housings, frames and brackets behind them */
+    var reflect = /^(sign(?!House|Bracket)|shop(?![A-Z])|edge|slHead|tlLamp|slab|lanternLamp)/.test(key);
+    var cast = CAST_KEYS.test(key);
+    var occlude = tier === 2 || /^(curb|gutter|slPole|slArm|slStrip|tlPole|tlArm|tlBox|upole|drainpipe|pilaster|parapet|cornice|awning|shopFrame|shopPillar|shopStep|baseAO|signHouse|vend|barrier|gantry|billboard|lantern)/.test(key);
+    var m = q.mat, plain = m.isMeshStandardMaterial && !m.map && !m.emissiveMap &&
+      !m.normalMap && !m.bumpMap && !m.roughnessMap && !m.metalnessMap;
+    var mk = plain
+      ? q.geo.uuid + "|plain|" + m.roughness + "|" + m.metalness + "|" +
+        m.emissive.getHex() + "|" + m.emissiveIntensity + "|" +
+        (m.flatShading ? 1 : 0) + "|" + (m.transparent ? 1 : 0) + "|" + m.opacity
+      : q.geo.uuid + "|" + m.uuid;
+    if (!merged[mk]) {
+      var baseMat = m;
+      if (plain) { baseMat = m.clone(); baseMat.color.setHex(0xffffff); }
+      merged[mk] = { name: key, geo: q.geo, mat: baseMat, plain: plain,
+        tier: tier, reflect: reflect, cast: cast, occlude: occlude, list: [] };
+    }
+    var g = merged[mk];
+    g.tier = Math.min(g.tier, tier);
+    g.reflect = g.reflect || reflect;
+    g.cast = g.cast || cast;
+    g.occlude = g.occlude && occlude;
+    q.list.forEach(function (it) { if (plain) it.c = m.color.getHex(); });
+    g.list.push.apply(g.list, q.list);
   });
+  var colTmp = new THREE.Color();
   Object.keys(merged).forEach(function (mk) {
     var q = merged[mk];
     chunkedInstanced(q.geo, q.mat, q.list, function (dummy, m) {
       dummy.position.set(m.x, m.y, m.z);
       dummy.rotation.set(m.rx, m.ry, m.rz);
       dummy.scale.set(m.sx, m.sy, m.sz);
-    }, { tier: q.tier, reflect: q.reflect });
+    }, { name: q.name, tier: q.tier, reflect: q.reflect, castShadow: q.cast,
+         occlude: q.occlude, size: q.tier === 0 ? 152 : q.tier === 1 ? 114 : 76,
+         setColor: q.plain ? function (m) { return colTmp.setHex(m.c); } : null,
+         signAtlas: !!q.mat.userData.signAtlas });
   });
   instQueues = {};
+}
+/* Merge transformed geometries (position/normal/uv) into one.
+   Static architecture was hundreds of individual meshes — each one a
+   draw call in the main pass, again in the puddle mirror, and again
+   in the shadow map. Merged by material within a sector, a whole
+   block face is one call per pass with identical triangles. */
+function mergeGeoms(parts) {
+  var pos = [], nor = [], uv = [], idx = [], offset = 0;
+  var v = new THREE.Vector3(), nm = new THREE.Matrix3();
+  parts.forEach(function (part) {
+    var geo = part.geo, m4 = part.matrix;
+    nm.getNormalMatrix(m4);
+    var p = geo.attributes.position, n = geo.attributes.normal, t = geo.attributes.uv;
+    for (var i = 0; i < p.count; i++) {
+      v.fromBufferAttribute(p, i).applyMatrix4(m4);
+      pos.push(v.x, v.y, v.z);
+      if (n) {
+        v.fromBufferAttribute(n, i).applyMatrix3(nm).normalize();
+        nor.push(v.x, v.y, v.z);
+      } else nor.push(0, 1, 0);
+      if (t) uv.push(t.getX(i), t.getY(i)); else uv.push(0, 0);
+    }
+    if (geo.index) {
+      for (var j = 0; j < geo.index.count; j++) idx.push(geo.index.getX(j) + offset);
+    } else {
+      for (var k = 0; k < p.count; k++) idx.push(k + offset);
+    }
+    offset += p.count;
+  });
+  var out = new THREE.BufferGeometry();
+  out.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+  out.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  out.setIndex(idx);
+  out.computeBoundingSphere();
+  return out;
 }
 /* segment (2D) vs building AABB: returns entry t or -1 */
 function segAabbT(x0, z0, x1, z1, c) {
@@ -666,15 +876,30 @@ function segAabbT(x0, z0, x1, z1, c) {
   }
   return tmin;
 }
-var lodDetailDist = 135, lodMidDist = 235;
-function sectorOccluded(cx, cz) {
+/* distances are to the sector edge (centre minus half-diagonal), so
+   detail survives to ~170 m from the camera and mid props to ~260 m:
+   beyond that they are sub-pixel in rain and fog */
+var lodDetailDist = 118, lodMidDist = 208;
+var OCC_SAMPLES = [[0, 0], [-26, -26], [26, -26], [-26, 26], [26, 26],
+                   [0, -30], [0, 30], [-30, 0], [30, 0]];
+function sectorOccluded(cx, cz, size) {
   var camX = camera.position.x, camZ = camera.position.z, camY = camera.position.y;
-  var samples = [[0, 0], [-52, -52], [52, -52], [-52, 52], [52, 52], [0, -60], [0, 60]];
-  for (var si = 0; si < samples.length; si++) {
-    var tx = cx + samples[si][0], tz = cz + samples[si][1];
+  var sc = (size || SECTOR) / SECTOR;
+  for (var si = 0; si < OCC_SAMPLES.length; si++) {
+    var tx = cx + OCC_SAMPLES[si][0] * sc, tz = cz + OCC_SAMPLES[si][1] * sc;
     var blocked = false;
-    for (var ci = 0; ci < colliders.length; ci++) {
-      var c = colliders[ci];
+    /* broadphase: only colliders near the ray (grid cells marched
+       along it) instead of every building in the city */
+    var seen = {}, cand = [];
+    var steps = Math.max(1, Math.ceil(Math.hypot(tx - camX, tz - camZ) / 19));
+    for (var st = 0; st <= steps; st++) {
+      var cell = collidersAt(camX + (tx - camX) * st / steps,
+                             camZ + (tz - camZ) * st / steps);
+      for (var cj = 0; cj < cell.length; cj++)
+        if (!seen[cell[cj]]) { seen[cell[cj]] = 1; cand.push(cell[cj]); }
+    }
+    for (var ci = 0; ci < cand.length; ci++) {
+      var c = colliders[cand[ci]];
       if (!c.h || c.h < 7) continue;
       /* skip the block the sample sits in/on */
       if (tx > c.minX - 2 && tx < c.maxX + 2 && tz > c.minZ - 2 && tz < c.maxZ + 2) continue;
@@ -687,29 +912,34 @@ function sectorOccluded(cx, cz) {
   }
   return true;
 }
-var sectorTimer = 0;
-function updateSectorVisibility(dt) {
-  sectorTimer -= dt;
-  if (sectorTimer > 0) return;
-  sectorTimer = 0.3;
+/* Staggered: one slice of chunks per frame, full sweep in ~8 frames.
+   The old all-at-once 0.3 s pass was a periodic CPU spike that read
+   as a hitch mid-street. */
+var sectorCursor = 0, sectorsShown = -1;
+function updateSectorVisibility() {
+  var n = sectorChunks.length;
+  if (!n) return;
+  if (sectorsShown < 0) sectorsShown = n;
+  var slice = Math.max(24, Math.ceil(n / 8));
   var camX = camera.position.x, camZ = camera.position.z;
-  for (var i = 0; i < sectorChunks.length; i++) {
-    var chunk = sectorChunks[i], s = chunk.userData.sector;
-    var dist = Math.max(0, Math.hypot(s.cx - camX, s.cz - camZ) - SECTOR * 0.68);
-    var limit = s.tier === 2 ? lodDetailDist : s.tier === 1 ? lodMidDist : 340;
+  for (var j = 0; j < slice; j++) {
+    var chunk = sectorChunks[sectorCursor];
+    sectorCursor = (sectorCursor + 1) % n;
+    var s = chunk.userData.sector;
+    var dist = Math.max(0, Math.hypot(s.cx - camX, s.cz - camZ) - s.size * 0.68);
+    var limit = s.tier === 2 ? lodDetailDist : s.tier === 1 ? lodMidDist : s.tier === 3 ? 9999 : 340;
     var show = dist < limit + (s.shown ? 14 : 0);   /* hysteresis band */
-    if (show && dist > 78 && sectorOccluded(s.cx, s.cz)) {
+    if (show && s.occlude && dist > 52 && sectorOccluded(s.cx, s.cz, s.size)) {
       s.occ++;
       if (s.occ >= 2) show = false;                 /* confirm before hiding */
     } else {
       s.occ = 0;
     }
-    s.shown = show;
-    chunk.visible = show;
-  }
-  for (var bi = 0; bi < buildingMeshes.length; bi++) {
-    var b = buildingMeshes[bi];
-    b.mesh.visible = Math.hypot(b.cx - camX, b.cz - camZ) < 355;
+    if (show !== s.shown) {
+      s.shown = show;
+      chunk.visible = show;
+      sectorsShown += show ? 1 : -1;
+    }
   }
 }
 var streakGeo = new THREE.PlaneGeometry(1, 1);
@@ -727,7 +957,7 @@ function buildStreaks() {
       dummy.position.set(m.x, 0.045, m.z);
       dummy.rotation.set(-Math.PI / 2, 0, m.angle);
       dummy.scale.set(m.wid, m.len, 1);
-    }, { tier: 1, renderOrder: 3, receiveShadow: false,
+    }, { name: "streak", size: 114, tier: 1, renderOrder: 3, receiveShadow: false, occlude: true,
          setColor: function (m) { return col.setHex(m.color).multiplyScalar(m.opacity * 0.15); } });
     streakQueue = [];
   }
@@ -739,7 +969,7 @@ function buildStreaks() {
       dummy.position.set(m.x, 0.04, m.z);
       dummy.rotation.set(-Math.PI / 2, 0, 0);
       dummy.scale.set(m.w, m.d, 1);
-    }, { tier: 1, renderOrder: 2, receiveShadow: false,
+    }, { name: "glowPool", size: 114, tier: 1, renderOrder: 2, receiveShadow: false, occlude: true,
          setColor: function (m) { return col.setHex(m.color).multiplyScalar(m.opacity * 0.08); } });
     glowPoolQueue = [];
   }
@@ -780,6 +1010,7 @@ var asphaltTex = canvasTex(256, 256, function (g, w, h) {
   }
 });
 asphaltTex.wrapS = asphaltTex.wrapT = THREE.RepeatWrapping;
+asphaltTex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
 var sidewalkTex = canvasTex(256, 256, function (g, w, h) {
   g.fillStyle = "#3f454f"; g.fillRect(0, 0, w, h);
@@ -875,7 +1106,7 @@ function pbrFromHeight(size, heightFn, strength) {
   function mk(c) {
     var t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
     return t;
   }
   return { height: mk(hc), normal: mk(nc) };
@@ -965,7 +1196,7 @@ flakePBR.normal.repeat.set(8, 8);
 /* ================= Sky & backdrop ================= */
 var skyUniforms = { uSunDir: { value: new THREE.Vector3(-0.32, 0.07, -1).normalize() } };
 var sky = new THREE.Mesh(new THREE.SphereGeometry(470, 40, 24), new THREE.ShaderMaterial({
-  side: THREE.BackSide, depthWrite: false, fog: false, uniforms: skyUniforms,
+  side: THREE.BackSide, depthWrite: true, fog: false, uniforms: skyUniforms,
   vertexShader: "varying vec3 vP; void main(){ vP=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }",
   fragmentShader: [
     "uniform vec3 uSunDir; varying vec3 vP;",
@@ -985,6 +1216,7 @@ var sky = new THREE.Mesh(new THREE.SphereGeometry(470, 40, 24), new THREE.Shader
     " gl_FragColor = vec4(col, 1.0); }"
   ].join("\n")
 }));
+sky.renderOrder = 3; sky.matrixAutoUpdate = false; sky.updateMatrix();   /* after buildings/road: depth rejects covered sky */
 scene.add(sky);
 var duskGlow = glowSprite(0xe8a37e, 370, 0.14);
 duskGlow.position.set(-105, 40, -420); scene.add(duskGlow);
@@ -1030,21 +1262,78 @@ var cloudMesh = new THREE.Mesh(new THREE.SphereGeometry(450, 32, 18), new THREE.
 }));
 cloudMesh.userData.noReflect = true;
 if (lowPower) cloudMesh.visible = false;   /* raymarch is GPU-only; sky+haze carry weak devices */
-cloudMesh.renderOrder = 1;
+cloudMesh.renderOrder = 1; cloudMesh.matrixAutoUpdate = false; cloudMesh.updateMatrix();
 scene.add(cloudMesh);
 
-/* Low drifting haze billboards between the towers (layered volume fog) */
-var hazeGroup = new THREE.Group();
-for (var hzi = 0; hzi < (lowPower ? 5 : 24); hzi++) {
-  var hz = glowSprite(0x8b99a8, 1, fxRand(0.03, 0.06));
-  var hzAng = fxRand(0, Math.PI * 2), hzRad = fxRand(55, 200);
-  hz.position.set(Math.cos(hzAng) * hzRad, fxRand(5, 20), Math.sin(hzAng) * hzRad);
-  hz.scale.set(fxRand(45, 95), fxRand(11, 22), 1);
-  hz.userData.drift = fxRand(0.4, 1.1);
-  hz.userData.noReflect = true;   /* haze billboards would wash the mirror */
-  hazeGroup.add(hz);
-}
-scene.add(hazeGroup);
+/* Low drifting haze billboards between the towers (layered volume
+   fog). One instanced draw instead of 24 sprites; drift is a single
+   accumulated uniform, wrapping exactly like the sprites did. */
+var hazeUniforms = null;
+var hazeGroup = (function buildHaze() {
+  var count = lowPower ? 5 : 24;
+  var pos = new Float32Array(count * 3);
+  var scl = new Float32Array(count * 2);
+  var misc = new Float32Array(count * 2);   /* opacity, drift */
+  for (var hzi = 0; hzi < count; hzi++) {
+    var hzOpacity = fxRand(0.03, 0.06);
+    var hzAng = fxRand(0, Math.PI * 2), hzRad = fxRand(55, 200);
+    pos[hzi * 3] = Math.cos(hzAng) * hzRad;
+    pos[hzi * 3 + 1] = fxRand(5, 20);
+    pos[hzi * 3 + 2] = Math.sin(hzAng) * hzRad;
+    scl[hzi * 2] = fxRand(45, 95);
+    scl[hzi * 2 + 1] = fxRand(11, 22);
+    misc[hzi * 2] = hzOpacity;
+    misc[hzi * 2 + 1] = fxRand(0.4, 1.1);
+  }
+  var geo = new THREE.InstancedBufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+    -0.5, -0.5, 0,  0.5, -0.5, 0,  0.5, 0.5, 0,  -0.5, 0.5, 0 ]), 3));
+  geo.setIndex([0, 1, 2, 0, 2, 3]);
+  geo.setAttribute("aPos", new THREE.InstancedBufferAttribute(pos, 3));
+  geo.setAttribute("aScale", new THREE.InstancedBufferAttribute(scl, 2));
+  geo.setAttribute("aMisc", new THREE.InstancedBufferAttribute(misc, 2));
+  geo.instanceCount = count;
+  hazeUniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog,
+    { uMap: { value: null }, uDriftTime: { value: 0 } }]);
+  var mat = new THREE.ShaderMaterial({
+    uniforms: hazeUniforms,
+    transparent: true, depthWrite: false, depthTest: true,
+    blending: THREE.AdditiveBlending, fog: true,
+    vertexShader: [
+      "#include <fog_pars_vertex>",
+      "attribute vec3 aPos; attribute vec2 aScale; attribute vec2 aMisc;",
+      "uniform float uDriftTime;",
+      "varying vec2 vUv; varying float vOpacity;",
+      "void main(){",
+      " vUv = position.xy + 0.5; vOpacity = aMisc.x;",
+      " vec3 center = aPos;",
+      " center.x = mod(aPos.x + uDriftTime * aMisc.y + 215.0, 430.0) - 215.0;",
+      " vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);",
+      " vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);",
+      " vec3 world = center + right * position.x * aScale.x + up * position.y * aScale.y;",
+      " vec4 mvPosition = viewMatrix * vec4(world, 1.0);",
+      " gl_Position = projectionMatrix * mvPosition;",
+      " #include <fog_vertex>",
+      "}"
+    ].join("\n"),
+    fragmentShader: [
+      "#include <fog_pars_fragment>",
+      "uniform sampler2D uMap;",
+      "varying vec2 vUv; varying float vOpacity;",
+      "void main(){",
+      " vec4 tex = texture2D(uMap, vUv);",
+      " gl_FragColor = vec4(vec3(0.258, 0.318, 0.396), tex.a * vOpacity);",
+      " #include <fog_fragment>",
+      "}"
+    ].join("\n")
+  });
+  hazeUniforms.uMap.value = glowTex;
+  var mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.userData.noReflect = true;   /* haze billboards would wash the mirror */
+  scene.add(mesh);
+  return mesh;
+})();
 
 /* Distant skyscrapers, tower, mountains */
 function facadeTexture(base, litRatio, storefront) {
@@ -1112,7 +1401,7 @@ function facadeTexture(base, litRatio, storefront) {
   function toTex(c) {
     var t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
-    t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
     if ("colorSpace" in t) t.colorSpace = THREE.SRGBColorSpace;
     return t;
   }
@@ -1127,34 +1416,36 @@ var facadeMats = [];
   var tex = facadeTexture(f[0], f[1], true);
   facadeMats.push(new THREE.MeshStandardMaterial({
     color: 0xb4b8bc, map: tex.map, emissive: 0xffffff, emissiveMap: tex.emissiveMap, emissiveIntensity: 0.28,
-    normalMap: lowPower ? null : facadePBR.normal, normalScale: new THREE.Vector2(0.75, 0.75),
-    bumpMap: lowPower ? null : facadePBR.height, bumpScale: 0.4,
+    normalMap: lowPower ? null : facadePBR.normal, normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: f[2], metalness: f[3], envMapIntensity: f[4] }));
 });
 var roofMat = new THREE.MeshStandardMaterial({ color: 0x14161f, roughness: 0.9 });
 var towerTex = facadeTexture("#3a424e", 0.26, false);
 var towerMat = new THREE.MeshStandardMaterial({ color: 0xa8adb4, map: towerTex.map, emissive: 0xffffff,
   emissiveMap: towerTex.emissiveMap, emissiveIntensity: 0.30,
-  normalMap: lowPower ? null : facadePBR.normal, normalScale: new THREE.Vector2(0.7, 0.7),
-  bumpMap: lowPower ? null : facadePBR.height, bumpScale: 0.35,
+  normalMap: lowPower ? null : facadePBR.normal, normalScale: new THREE.Vector2(0.8, 0.8),
   roughness: 0.68, metalness: 0.14, envMapIntensity: 0.32 });
 
+var skylineParts = [];
 for (var di = 0; di < 46; di++) {
   var ang = di / 46 * Math.PI * 2 + rand(-0.05, 0.05);
   var dist = rand(280, 430), bh = rand(45, 150), bw = rand(26, 52);
   var tGeo = new THREE.BoxGeometry(bw, bh, bw);
   var tUv = tGeo.attributes.uv;
   for (var tui = 0; tui < tUv.count; tui++) tUv.setXY(tui, tUv.getX(tui) * bw / 20, tUv.getY(tui) * bh / 34);
-  var tower = new THREE.Mesh(tGeo, towerMat);
-  tower.position.set(Math.cos(ang) * dist, bh / 2, Math.sin(ang) * dist);
-  tower.rotation.y = rand(0, 3);
-  scene.add(tower);
+  var towerX = Math.cos(ang) * dist, towerZ = Math.sin(ang) * dist;
+  var towerRot = rand(0, 3);
+  skylineParts.push({ geo: tGeo, matrix: new THREE.Matrix4()
+    .makeRotationY(towerRot).setPosition(towerX, bh / 2, towerZ) });
   if (Math.random() < 0.4) {
-    var beacon = glowSprite(0xff3344, 6, 0.42);
-    beacon.position.set(tower.position.x, bh + 3, tower.position.z);
+    var beacon = glowSprite(0xff3344, 6, 0.42, true);
+    beacon.position.set(towerX, bh + 3, towerZ);
     scene.add(beacon);
   }
 }
+var skyline = new THREE.Mesh(mergeGeoms(skylineParts), towerMat);
+skyline.frustumCulled = false; skyline.matrixAutoUpdate = false; skyline.updateMatrix();
+scene.add(skyline);
 /* Landmark spire tower to the north */
 (function landmark() {
   var g = new THREE.Group();
@@ -1185,7 +1476,8 @@ for (var di = 0; di < 46; di++) {
   scene.add(g);
 })();
 var mtnMat = new THREE.MeshStandardMaterial({ color: 0x424c5c, roughness: 1, flatShading: true,
-  normalMap: lowPower ? null : texRepeat(rockPBR.normal, 6, 3), bumpMap: lowPower ? null : texRepeat(rockPBR.height, 6, 3), bumpScale: 1.2 });
+  normalMap: lowPower ? null : texRepeat(rockPBR.normal, 6, 3), normalScale: new THREE.Vector2(1.1, 1.1) });
+var mountainParts = [];
 for (var mi = 0; mi < 14; mi++) {
   var ma = mi / 14 * Math.PI * 2 + 0.2, mh = rand(55, 120);
   var mtnGeo = new THREE.ConeGeometry(rand(90, 160), mh, 30, 8);
@@ -1198,11 +1490,15 @@ for (var mi = 0; mi < 14; mi++) {
     mPos.setY(mvi, my + (hash2(mvi, mi) - 0.5) * mh * 0.03 * (1 - mFrac));
   }
   mtnGeo.computeVertexNormals();
-  var mtn = new THREE.Mesh(mtnGeo, mtnMat);
-  mtn.position.set(Math.cos(ma) * rand(520, 640), mh / 2 - 6, Math.sin(ma) * rand(520, 640));
-  mtn.rotation.y = rand(0, 3);
-  scene.add(mtn);
+  var mtnX = Math.cos(ma) * rand(520, 640), mtnZ = Math.sin(ma) * rand(520, 640);
+  var mtnRot = rand(0, 3);
+  mountainParts.push({ geo: mtnGeo, matrix: new THREE.Matrix4()
+    .makeRotationY(mtnRot).setPosition(mtnX, mh / 2 - 6, mtnZ) });
 }
+var mountains = new THREE.Mesh(mergeGeoms(mountainParts), mtnMat);
+mountains.frustumCulled = false; mountains.matrixAutoUpdate = false; mountains.updateMatrix();
+mountains.userData.noReflect = true;   /* beyond the mirror's far plane */
+scene.add(mountains);
 
 /* Procedural terrain: fbm heightfield, flat under the city, rising to
    forested hills and rock beyond the skyline. Vertex colours by height
@@ -1240,9 +1536,9 @@ for (var mi = 0; mi < 14; mi++) {
   geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
   var terrain = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.96, metalness: 0,
-    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 90, 90), normalScale: new THREE.Vector2(0.6, 0.6),
-    bumpMap: lowPower ? null : texRepeat(rockPBR.height, 90, 90), bumpScale: 0.8 }));
+    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 90, 90), normalScale: new THREE.Vector2(0.75, 0.75) }));
   terrain.receiveShadow = true;
+  terrain.renderOrder = 2; terrain.matrixAutoUpdate = false; terrain.updateMatrix();
   terrain.userData.noReflect = true;
   scene.add(terrain);
 })();
@@ -1252,25 +1548,50 @@ var PITCH = 76, ROAD_HALF = 9, BOUND = 172;
 var ROADS = [-152, -76, 0, 76, 152];
 var colliders = [];   // {minX,maxX,minZ,maxZ}
 var propColliders = [];   /* {x,z,r} poles / trees / gantry legs */
+/* Collision broadphase: static colliders bucketed into a 19 m grid.
+   collide() runs up to 8 substeps per frame and stepTraffic checks
+   every NPC against every building; scanning all ~200 buildings and
+   ~300 props each time was pure CPU burn inside the city. */
+var GRID_CELL = 19, colliderGrid = {}, propGrid = {};
+function gridKey(cx, cz) { return cx + "," + cz; }
+function buildColliderGrid() {
+  colliderGrid = {}; propGrid = {};
+  colliders.forEach(function (c, i) {
+    var x0 = Math.floor((c.minX - 3) / GRID_CELL), x1 = Math.floor((c.maxX + 3) / GRID_CELL);
+    var z0 = Math.floor((c.minZ - 3) / GRID_CELL), z1 = Math.floor((c.maxZ + 3) / GRID_CELL);
+    for (var gx = x0; gx <= x1; gx++)
+      for (var gz = z0; gz <= z1; gz++) {
+        var k = gridKey(gx, gz);
+        (colliderGrid[k] = colliderGrid[k] || []).push(i);
+      }
+  });
+  propColliders.forEach(function (p, i) {
+    var k = gridKey(Math.floor(p.x / GRID_CELL), Math.floor(p.z / GRID_CELL));
+    (propGrid[k] = propGrid[k] || []).push(i);
+  });
+}
+function collidersAt(x, z) {
+  return colliderGrid[gridKey(Math.floor(x / GRID_CELL),
+                               Math.floor(z / GRID_CELL))] || EMPTY_LIST;
+}
+var EMPTY_LIST = [];
 
 var ground = new THREE.Mesh(new THREE.PlaneGeometry(1500, 1500),
   new THREE.MeshStandardMaterial({ map: groundTex, color: 0x8d9a94,
-    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 70, 70), normalScale: new THREE.Vector2(0.5, 0.5),
-    bumpMap: lowPower ? null : texRepeat(rockPBR.height, 70, 70), bumpScale: 0.5,
+    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 70, 70), normalScale: new THREE.Vector2(0.65, 0.65),
     roughness: 0.9, metalness: 0.0, envMapIntensity: 0.18 }));
-ground.rotation.x = -Math.PI / 2; ground.position.y = -0.08;
+ground.rotation.x = -Math.PI / 2; ground.position.y = -0.08; ground.renderOrder = 2;
+ground.matrixAutoUpdate = false; ground.updateMatrix();
 ground.receiveShadow = true; ground.userData.noReflect = true; scene.add(ground);
 if (lowPower) ground.visible = false;   /* terrain carries the base; saves overdraw */
 
 var roadMat = new THREE.MeshStandardMaterial({
   map: asphaltTex, color: 0xaab2bc,
-  normalMap: lowPower ? null : asphaltPBR.normal, normalScale: new THREE.Vector2(0.8, 0.8),
-  bumpMap: lowPower ? null : asphaltPBR.height, bumpScale: 0.35,
+  normalMap: lowPower ? null : asphaltPBR.normal, normalScale: new THREE.Vector2(0.9, 0.9),
   roughness: 0.72, roughnessMap: lowPower ? null : asphaltPBR.height, metalness: 0.08, envMapIntensity: 0.4 });
 var sidewalkMat = new THREE.MeshStandardMaterial({
   map: sidewalkTex, color: 0x9aa2ac,
-  normalMap: lowPower ? null : texRepeat(sidewalkPBR.normal, 10, 10), normalScale: new THREE.Vector2(0.85, 0.85),
-  bumpMap: lowPower ? null : texRepeat(sidewalkPBR.height, 10, 10), bumpScale: 0.4,
+  normalMap: lowPower ? null : texRepeat(sidewalkPBR.normal, 10, 10), normalScale: new THREE.Vector2(0.95, 0.95),
   roughness: 0.78, roughnessMap: lowPower ? null : texRepeat(sidewalkPBR.height, 10, 10),
   metalness: 0.04, envMapIntensity: 0.35 });
 sidewalkTex.repeat.set(10, 10);
@@ -1409,8 +1730,7 @@ function sizeReflectRT() {
   var fbTex = asphaltTex.clone(); fbTex.needsUpdate = true; fbTex.repeat.set(30, 30);
   wetRoadFallback = new THREE.MeshStandardMaterial({
     map: fbTex, color: 0xa7b0ba,
-    normalMap: lowPower ? null : texRepeat(asphaltPBR.normal, 30, 30), normalScale: new THREE.Vector2(0.75, 0.75),
-    bumpMap: lowPower ? null : texRepeat(asphaltPBR.height, 30, 30), bumpScale: 0.3,
+    normalMap: lowPower ? null : texRepeat(asphaltPBR.normal, 30, 30), normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: 0.46, roughnessMap: lowPower ? null : texRepeat(asphaltPBR.height, 30, 30),
     metalness: 0.22, envMapIntensity: 0.8 });
   reflectEnabled = true;
@@ -1667,18 +1987,16 @@ function flatBox(w, d, mat, x, z, y) {
   markingQueue[key].list.push({ w: w, d: d, x: x, z: z, y: y == null ? 0.035 : y });
 }
 function buildMarkings() {
-  var dummy = new THREE.Object3D();
+  /* sector-chunked like everything else: whole-city marking meshes
+     were drawn (and vertex-processed) from every viewpoint */
   Object.keys(markingQueue).forEach(function (key) {
     var q = markingQueue[key];
-    var inst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 0.016, 1), q.mat, q.list.length);
-    q.list.forEach(function (m, i) {
-      dummy.position.set(m.x, m.y, m.z);
-      dummy.scale.set(m.w, 1, m.d);
-      dummy.rotation.set(0, 0, 0);
-      dummy.updateMatrix(); inst.setMatrixAt(i, dummy.matrix);
-    });
-    inst.receiveShadow = true;
-    scene.add(inst);
+    chunkedInstanced(new THREE.BoxGeometry(1, 0.016, 1), q.mat, q.list,
+      function (dummy, m) {
+        dummy.position.set(m.x, m.y, m.z);
+        dummy.scale.set(m.w, 1, m.d);
+        dummy.rotation.set(0, 0, 0);
+      }, { name: "marking", size: 152, tier: 1, occlude: true });
   });
   markingQueue = {};
 }
@@ -1779,6 +2097,7 @@ buildMarkings();
   }
   puddleMesh.renderOrder = 1;
   puddleMesh.receiveShadow = true;
+  puddleMesh.userData.noReflect = true; puddleMesh.matrixAutoUpdate = false; puddleMesh.updateMatrix();
   scene.add(puddleMesh);
 })();
 
@@ -1857,21 +2176,68 @@ function horizontalSignTex(entry, pal) {
   return tex;
 }
 var signFrameMat = new THREE.MeshStandardMaterial({ color: 0x14161f, roughness: 0.6, metalness: 0.4 });
-var signMatCache = {}, flickerMats = [];
-function signMat(tex) {
-  /* three brightness tiers: real streets mix dim, normal and bright signs */
-  var tierHash = 0;
-  for (var thi = 0; thi < tex.uuid.length; thi++) tierHash = (tierHash * 31 + tex.uuid.charCodeAt(thi)) | 0;
-  var tier = Math.abs(tierHash) % 3;
-  var key = tex.uuid + ":" + tier;
-  if (!signMatCache[key]) {
-    var m = new THREE.MeshStandardMaterial({ color: 0x9aa0a8, map: tex, emissive: 0xffffff,
-      emissiveMap: tex, emissiveIntensity: [0.14, 0.26, 0.40][tier], roughness: 0.55 });
-    m.userData.baseEmissive = m.emissiveIntensity;
-    signMatCache[key] = m;
-    if (tier === 0 && flickerMats.length < 5) flickerMats.push(m);
-  }
-  return signMatCache[key];
+/* Sign texture atlas: ~56 sign designs were ~56 materials, each
+   split into per-sector chunks — hundreds of draw calls for the
+   signs alone, doubled in the mirror. All designs now live in two
+   atlases (vertical/horizontal); per-instance attributes carry the
+   UV rect, brightness tier and flicker phase, so every sign in a
+   sector is one draw call with identical artwork. */
+var signFlickerUniform = { value: 0 };
+var signAtlases = {};
+function signAtlas(kind) {
+  if (signAtlases[kind]) return signAtlases[kind];
+  var vert = kind === "v";
+  var cellW = vert ? 160 : 784, cellH = vert ? 512 : 160;
+  var cols = vert ? 8 : 2, rows = Math.ceil(NEON.length / cols);
+  var atlasW = cellW * cols, atlasH = cellH * rows, pad = 8;
+  var canvas = document.createElement("canvas");
+  canvas.width = atlasW; canvas.height = atlasH;
+  var g = canvas.getContext("2d");
+  var rects = [], flickerCount = 0;
+  NEON.forEach(function (entry, i) {
+    var pal = SIGN_PALETTES[i % SIGN_PALETTES.length];
+    var tex = vert
+      ? verticalSignTex(entry.t, pal, ["1F", "B1", "24H"][entry.t.length % 3])
+      : horizontalSignTex(entry, pal);
+    var img = tex.image;
+    var cx = (i % cols) * cellW, cy = Math.floor(i / cols) * cellH;
+    g.fillStyle = pal.bg; g.fillRect(cx, cy, cellW, cellH);
+    g.drawImage(img, cx + pad, cy + pad);
+    var tier = (i * 7 + (vert ? 0 : 3)) % 3;
+    rects.push({
+      uv: [(cx + pad) / atlasW, 1 - (cy + pad + img.height) / atlasH,
+           img.width / atlasW, img.height / atlasH],
+      em: [0.14, 0.26, 0.40][tier],
+      flicker: tier === 0 && flickerCount < 5 ? flickerCount++ : -1
+    });
+  });
+  var atlasTex = new THREE.CanvasTexture(canvas);
+  atlasTex.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  if ("colorSpace" in atlasTex) atlasTex.colorSpace = THREE.SRGBColorSpace;
+  var mat = new THREE.MeshStandardMaterial({ color: 0x9aa0a8, map: atlasTex,
+    emissive: 0xffffff, emissiveMap: atlasTex, emissiveIntensity: 1, roughness: 0.55 });
+  mat.userData.signAtlas = true;
+  mat.onBeforeCompile = function (shader) {
+    shader.uniforms.uFlickerTime = signFlickerUniform;
+    shader.vertexShader = "attribute vec4 aUvRect; attribute vec2 aSignEm;" +
+      "varying vec2 vSignEm;\n" + shader.vertexShader.replace(
+      "#include <uv_vertex>",
+      "#include <uv_vertex>\n" +
+      "vMapUv = aUvRect.xy + vMapUv * aUvRect.zw;\n" +
+      "vEmissiveMapUv = aUvRect.xy + vEmissiveMapUv * aUvRect.zw;\n" +
+      "vSignEm = aSignEm;");
+    shader.fragmentShader = "uniform float uFlickerTime; varying vec2 vSignEm;\n" +
+      shader.fragmentShader.replace("#include <emissivemap_fragment>",
+      "#include <emissivemap_fragment>\n" +
+      "float signFlick = 1.0;\n" +
+      "if (vSignEm.y >= 0.0) { float fn = sin(uFlickerTime * 23.0 + vSignEm.y * 17.3)" +
+      " * sin(uFlickerTime * 7.1 + vSignEm.y * 5.7);" +
+      " signFlick = fn > 0.86 ? 0.55 : 0.94 + fn * 0.05; }\n" +
+      "totalEmissiveRadiance *= vSignEm.x * signFlick;");
+  };
+  mat.customProgramCacheKey = function () { return "signAtlas"; };
+  signAtlases[kind] = { tex: atlasTex, mat: mat, rects: rects };
+  return signAtlases[kind];
 }
 /* Street-level signs also get a shaped mirror decal on the wet road
    (built after all signs are placed) so standing water shows the actual
@@ -1880,35 +2246,35 @@ function signMat(tex) {
 var signMirrorSpecs = [];
 function pickSign() {
   var i = Math.floor(Math.random() * NEON.length);
-  return { entry: NEON[i], pal: SIGN_PALETTES[i % SIGN_PALETTES.length] };
+  return { i: i, entry: NEON[i], pal: SIGN_PALETTES[i % SIGN_PALETTES.length] };
 }
 function addVerticalSign(x, y, z, rotY, scale) {
   var picked = pickSign(), entry = picked.entry, pal = picked.pal;
   var chars = entry.t.length, sc = scale || 1;
   var h = (1.5 * chars + 0.68) * sc, wdt = 1.55 * sc;
-  var tex = verticalSignTex(entry.t, pal, ["1F", "B1", "24H"][chars % 3]);
-  var mat = signMat(tex);
+  var atlas = signAtlas("v"), rect = atlas.rects[picked.i];
   if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
   var sfx = Math.sin(rotY), sfz = Math.cos(rotY);
   queueInst("signHouse", unitBoxGeo, signFrameMat,
     x - sfx * 0.13, y + h / 2, z - sfz * 0.13, rotY, wdt + 0.3, h + 0.3, 0.22);
   queueInst("signBracket", unitBoxGeo, signFrameMat,
     x - sfx * 0.45, y + h - 0.3, z - sfz * 0.45, rotY, 0.09, 0.09, 0.85);
-  queueInst("sign" + mat.uuid, unitBoxGeo, mat, x, y + h / 2, z, rotY, wdt, h, 0.22);
-  if (y < 7) signMirrorSpecs.push({ tex: tex, x: x, z: z, rotY: rotY, w: wdt, h: h });
+  var signItem = queueInst("signV", unitBoxGeo, atlas.mat, x, y + h / 2, z, rotY, wdt, h, 0.22);
+  signItem.uvRect = rect.uv; signItem.signEm = rect.em; signItem.signFlicker = rect.flicker;
+  if (y < 7) signMirrorSpecs.push({ kind: "v", uvRect: rect.uv, x: x, z: z, rotY: rotY, w: wdt, h: h });
   return pal.bg;
 }
 function addHorizontalSign(x, y, z, rotY, wdt) {
   var picked = pickSign(), entry = picked.entry, pal = picked.pal;
-  var tex = horizontalSignTex(entry, pal);
-  var mat = signMat(tex);
+  var atlas = signAtlas("h"), rect = atlas.rects[picked.i];
   if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
   var hfx = Math.sin(rotY), hfz = Math.cos(rotY);
   queueInst("signHouse", unitBoxGeo, signFrameMat,
     x - hfx * 0.10, y, z - hfz * 0.10, rotY, (wdt || 8) + 0.24, 1.78, 0.16);
-  queueInst("sign" + mat.uuid, unitBoxGeo, mat, x, y, z, rotY, wdt || 8, 1.55, 0.24);
+  var signItem = queueInst("signH", unitBoxGeo, atlas.mat, x, y, z, rotY, wdt || 8, 1.55, 0.24);
+  signItem.uvRect = rect.uv; signItem.signEm = rect.em; signItem.signFlicker = rect.flicker;
   if (y < 7 && (wdt || 8) >= 11)
-    signMirrorSpecs.push({ tex: tex, x: x, z: z, rotY: rotY, w: (wdt || 8) * 0.8, h: 3.4 });
+    signMirrorSpecs.push({ kind: "h", uvRect: rect.uv, x: x, z: z, rotY: rotY, w: (wdt || 8) * 0.8, h: 3.4 });
   return pal.bg;
 }
 
@@ -1981,6 +2347,10 @@ var shopTexes = ["#d9c39a", "#a9c4cc", "#cdb0ba", "#b2c4ae", "#d6c8a8", "#cdb49c
     g.fillStyle = sheen; g.fillRect(0, 0, w, h);
   });
 });
+var buildingQueue = [];
+var roofAcMat = new THREE.MeshStandardMaterial({ color: 0x39404f, roughness: 0.8 });
+var roofConeMat = new THREE.MeshStandardMaterial({ color: 0x232c36, roughness: 0.75, flatShading: true });
+var roofConeGeo = new THREE.ConeGeometry(1, 1, 4);
 function addBuilding(cx, cz, w, d, h, faceAngle) {
   var mat = pick(facadeMats);
   var bGeo = new THREE.BoxGeometry(w, h, d);
@@ -1988,22 +2358,20 @@ function addBuilding(cx, cz, w, d, h, faceAngle) {
   for (var bui = 0; bui < bUv.count; bui++) {
     bUv.setXY(bui, bUv.getX(bui) * Math.max(w, d) / 20, bUv.getY(bui) * h / 34);
   }
-  var b = new THREE.Mesh(bGeo, mat);   /* parapet slab caps the roof */
-  b.position.set(cx, h / 2, cz);
-  b.castShadow = true; b.receiveShadow = true;
-  scene.add(b);
+  /* queued, then merged by facade material within each sector:
+     ~180 building meshes become a handful of chunks per block */
+  buildingQueue.push({ geo: bGeo, mat: mat, cx: cx, cz: cz,
+    matrix: new THREE.Matrix4().setPosition(cx, h / 2, cz) });
   colliders.push({ minX: cx - w / 2, maxX: cx + w / 2, minZ: cz - d / 2, maxZ: cz + d / 2, h: h });
-  buildingMeshes.push({ mesh: b, cx: cx, cz: cz, h: h });
   /* rooftop clutter + beacon */
   if (Math.random() < 0.7) {
-    var ac = new THREE.Mesh(new THREE.BoxGeometry(rand(2, 4), 1.2, rand(2, 4)),
-      new THREE.MeshStandardMaterial({ color: 0x39404f, roughness: 0.8 }));
-    ac.position.set(cx + rand(-w / 4, w / 4), h + 0.6, cz + rand(-d / 4, d / 4));
-    ac.userData.noReflect = true;
-    scene.add(ac);
+    var acW = rand(2, 4), acD = rand(2, 4);
+    var acX = cx + rand(-w / 4, w / 4), acZ = cz + rand(-d / 4, d / 4);
+    if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    queueInst("roofAC", unitBoxGeo, roofAcMat, acX, h + 0.6, acZ, 0, acW, 1.2, acD);
   }
   if (h > 30 && Math.random() < 0.6) {
-    var bc = glowSprite(0xff3344, 4.2, 0.42);
+    var bc = glowSprite(0xff3344, 4.2, 0.42, true);
     bc.position.set(cx, h + 2.2, cz); scene.add(bc);
   }
   /* faceAngle: direction the storefront faces (unit vector fx,fz) */
@@ -2192,20 +2560,15 @@ function addBuilding(cx, cz, w, d, h, faceAngle) {
         frontZ + sideZ * condOff + fz * 0.34, rotY, 0.42, 0.55, 0.22);
   }
   if (h < 17 && Math.random() < 0.22) {
-    var roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w, d) * 0.78, 2.6, 4),
-      new THREE.MeshStandardMaterial({ color: 0x232c36, roughness: 0.75, flatShading: true }));
-    roof.position.set(cx, h + 1.25, cz);
-    roof.rotation.y = Math.PI / 4;
-    roof.scale.set(w / Math.max(w, d), 1, d / Math.max(w, d));
-    roof.castShadow = true; roof.userData.noReflect = true; scene.add(roof);
+    queueInst("roofCone", roofConeGeo, roofConeMat, cx, h + 1.25, cz,
+      Math.PI / 4, w * 0.78, 2.6, d * 0.78);
     for (var li2 = -1; li2 <= 1; li2++) {
-      var lant = glowSprite(0xff5a3a, 2.1, 0.38);
+      var lant = glowSprite(0xff5a3a, 2.1, 0.38, true);
       lant.position.set(frontX + sideX * li2 * faceW * 0.3 + fx * 1.1, 3.1,
         frontZ + sideZ * li2 * faceW * 0.3 + fz * 1.1);
       scene.add(lant);
     }
   }
-  return b;
 }
 
 /* Trees */
@@ -2241,20 +2604,20 @@ function buildTrees() {
       var by = (i === 0 ? fxRand(4.8, 5.5) : fxRand(3.1, 5.4)) * t.s;
       var bs = fxRand(0.42, 1.05) * t.s;
       var bucket = t.sakura ? leafMats.length + (i % sakuraMats.length) : (i % leafMats.length);
-      buckets[bucket].push({ x: bx, y: by, z: bz, s: bs, r: a * 2.3 });
+      buckets[bucket].push({ x: bx, y: by, z: bz, s: bs, r: a * 2.3, i: i });
     }
   });
   chunkedInstanced(new THREE.CylinderGeometry(0.13, 0.26, 3.1, 10), trunkMat,
     treeQueue, function (d, t) {
       d.position.set(t.x, 1.55 * t.s, t.z);
       d.scale.setScalar(t.s); d.rotation.set(0, t.ti * 1.7, 0);
-    }, { tier: 1, reflect: true, castShadow: true });
+    }, { name: 'trunk', size: 114, tier: 1, reflect: true, castShadow: true });
   chunkedInstanced(new THREE.CylinderGeometry(0.035, 0.09, 2.0, 7), trunkMat,
     branchSpots, function (d, b) {
       d.position.set(b.x, b.y, b.z);
       d.scale.setScalar(b.s);
       d.rotation.set(0, b.ry, b.rz);
-    }, { tier: 2, castShadow: true });
+    }, { name: 'branch', tier: 2, occlude: true });
   /* canopy blobs displaced by noise so no two silhouettes read as spheres */
   var blobGeo = new THREE.IcosahedronGeometry(1, 1);
   var bPos = blobGeo.attributes.position;
@@ -2264,15 +2627,24 @@ function buildTrees() {
     bPos.setXYZ(bvi, bx2 * bDisp, by2 * bDisp * 0.92, bz2 * bDisp);
   }
   blobGeo.computeVertexNormals();
-  buckets.forEach(function (list, bi) {
+  /* one chunk type per foliage family (instance colour carries the
+     per-blob tint): nine material buckets x sectors was ~190 chunks */
+  var canopyCol = new THREE.Color();
+  [[leafMats, 0], [sakuraMats, leafMats.length]].forEach(function (fam) {
+    var mats = fam[0], off = fam[1], list = [];
+    mats.forEach(function (mat, mi) {
+      buckets[off + mi].forEach(function (b) {
+        b.c = mat.color.getHex(); list.push(b);
+      });
+    });
     if (!list.length) return;
-    var mat = bi < leafMats.length ? leafMats[bi] : sakuraMats[bi - leafMats.length];
-    list.forEach(function (b, i) { b.i = i; });
-    chunkedInstanced(blobGeo, mat, list, function (d, b) {
+    var baseMat = mats[0].clone(); baseMat.color.setHex(0xffffff);
+    chunkedInstanced(blobGeo, baseMat, list, function (d, b) {
       d.position.set(b.x, b.y, b.z);
       d.scale.set(b.s * (0.85 + (b.i % 3) * 0.16), b.s * (0.62 + (b.i % 4) * 0.13), b.s);
       d.rotation.set(b.r, b.r * 1.3, 0);
-    }, { tier: 1, reflect: true, castShadow: true });
+    }, { name: 'canopy', size: 114, tier: 1, reflect: true, castShadow: true,
+         setColor: function (b) { return canopyCol.setHex(b.c); } });
   });
   /* hedge planters lining the sidewalks */
   var hedgeSpots = [];
@@ -2301,7 +2673,7 @@ function buildTrees() {
       d.position.set(hs.x, 0.42, hs.z);
       d.scale.set(hs.sx, 0.85, 0.95);
       d.rotation.set(0, hs.rot, 0);
-    }, { tier: 1, reflect: true, castShadow: true });
+    }, { name: 'hedge', size: 114, tier: 1, reflect: true });
 }
 
 /* Blocks: sidewalk slab + perimeter buildings (two park blocks reserved) */
@@ -2309,9 +2681,8 @@ var blockCenters = [-114, -38, 38, 114];
 var parkBlocks = { "38,-38": "falls", "-114,38": "sakura" };
 blockCenters.forEach(function (bx) {
   blockCenters.forEach(function (bz) {
-    var slab = new THREE.Mesh(new THREE.BoxGeometry(56, 0.22, 56), sidewalkMat);
-    slab.position.set(bx, 0.11, bz);
-    slab.receiveShadow = true; scene.add(slab);
+    if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    queueInst("slab", unitBoxGeo, sidewalkMat, bx, 0.11, bz, 0, 56, 0.22, 56);
     var key = bx + "," + bz;
     if (parkBlocks[key]) return;   /* filled below */
     /* perimeter buildings facing each street */
@@ -2346,6 +2717,28 @@ blockCenters.forEach(function (bx) {
   });
 });
 
+/* Merge the queued buildings by facade material within each sector.
+   Same boxes, same UVs, same materials — one draw call per material
+   per block in the main pass, the mirror and the shadow map,
+   instead of one per building in all three. */
+(function buildBuildings() {
+  var groups = {};
+  buildingQueue.forEach(function (b) {
+    var k = sectorKey(b.cx, b.cz, 152) + "|" + b.mat.uuid;
+    if (!groups[k]) groups[k] = { mat: b.mat, sector: sectorKey(b.cx, b.cz, 152), parts: [] };
+    groups[k].parts.push(b);
+  });
+  buildingQueue = [];
+  Object.keys(groups).forEach(function (k) {
+    var g = groups[k];
+    var mesh = new THREE.Mesh(mergeGeoms(g.parts), g.mat); mesh.name = "building";
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.layers.enable(1);   /* wet-road mirror */
+    registerChunk(mesh, g.sector, 0, true, false, 152);
+  });
+})();
+
 /* Displaced, PBR-textured park lawn (gentle mounds, thatch normal map) */
 function parkGround(bx, bz) {
   var geo = new THREE.PlaneGeometry(54, 54, 36, 36);
@@ -2359,8 +2752,7 @@ function parkGround(bx, bz) {
   geo.computeVertexNormals();
   var mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
     map: texRepeat(grassTex, 14, 14), color: 0xa8b8a4,
-    normalMap: lowPower ? null : texRepeat(grassPBR.normal, 14, 14), normalScale: new THREE.Vector2(0.7, 0.7),
-    bumpMap: lowPower ? null : texRepeat(grassPBR.height, 14, 14), bumpScale: 0.35,
+    normalMap: lowPower ? null : texRepeat(grassPBR.normal, 14, 14), normalScale: new THREE.Vector2(0.8, 0.8),
     roughness: 0.92, metalness: 0 }));
   mesh.position.set(bx, 0.3, bz);
   mesh.receiveShadow = true;
@@ -2382,12 +2774,14 @@ var waterfallTex = canvasTex(128, 256, function (g, w, h) {
 });
 waterfallTex.wrapS = waterfallTex.wrapT = THREE.RepeatWrapping;
 var waterfallMats = [];
+var ringSpokeMat = new THREE.MeshStandardMaterial({ color: 0x39424f, metalness: 0.6, roughness: 0.45 });
 (function fallsPark() {
   var bx = 38, bz = -38;
   var grass = parkGround(bx, bz);
   /* cliff */
   var rockMat = new THREE.MeshStandardMaterial({ color: 0x46524e, roughness: 1, flatShading: true,
-    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 3, 3), bumpMap: lowPower ? null : texRepeat(rockPBR.height, 3, 3), bumpScale: 0.9 });
+    normalMap: lowPower ? null : texRepeat(rockPBR.normal, 3, 3), normalScale: new THREE.Vector2(1.0, 1.0) });
+  var rockParts = [];
   for (var i = 0; i < 9; i++) {
     var rockGeo = new THREE.DodecahedronGeometry(rand(4, 8.5), 1);
     var rPos = rockGeo.attributes.position;
@@ -2396,11 +2790,14 @@ var waterfallMats = [];
       rPos.setXYZ(rvi, rPos.getX(rvi) * rd, rPos.getY(rvi) * rd, rPos.getZ(rvi) * rd);
     }
     rockGeo.computeVertexNormals();
-    var rock = new THREE.Mesh(rockGeo, rockMat);
-    rock.position.set(bx + 13 + rand(-4, 6), rand(2, 9), bz + rand(-17, 17));
-    rock.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
-    rock.castShadow = true; scene.add(rock);
+    var rockX = bx + 13 + rand(-4, 6), rockY = rand(2, 9), rockZ = bz + rand(-17, 17);
+    var rockEuler = new THREE.Euler(rand(0, 3), rand(0, 3), rand(0, 3));
+    rockParts.push({ geo: rockGeo, matrix: new THREE.Matrix4()
+      .makeRotationFromEuler(rockEuler).setPosition(rockX, rockY, rockZ) });
   }
+  var rocks = new THREE.Mesh(mergeGeoms(rockParts), rockMat);
+  rocks.castShadow = true; rocks.receiveShadow = true;
+  scene.add(rocks);
   colliders.push({ minX: bx + 5, maxX: bx + 27, minZ: bz - 24, maxZ: bz + 24 });
   /* waterfall sheets facing the west road */
   [-9, 0, 9].forEach(function (dz, idx) {
@@ -2413,7 +2810,7 @@ var waterfallMats = [];
     sheet.rotation.y = -Math.PI / 2;
     sheet.rotation.x = 0.06;
     scene.add(sheet);
-    var mist = glowSprite(0xe4f4ff, 13, 0.3);
+    var mist = glowSprite(0xe4f4ff, 13, 0.3, true);
     mist.position.set(bx + 3.5, 1.8, bz + dz); scene.add(mist);
   });
   /* pond with neon sheen */
@@ -2427,24 +2824,22 @@ var waterfallMats = [];
   }
   addHorizontalSign(bx - 24, 5.4, bz + 14, -Math.PI / 2, 9);
   /* bridge rail across the top of the falls + neon rings flanking it */
-  var rail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.9, 34),
-    new THREE.MeshStandardMaterial({ color: 0x2c3644, metalness: 0.6, roughness: 0.4 }));
-  rail.position.set(bx + 8.5, 21.4, bz); scene.add(rail);
-  var railGlow = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 34), tealGlowMat);
-  railGlow.position.set(bx + 8.2, 21.9, bz); scene.add(railGlow);
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  queueInst("fallsRail", unitBoxGeo,
+    new THREE.MeshStandardMaterial({ color: 0x2c3644, metalness: 0.6, roughness: 0.4 }),
+    bx + 8.5, 21.4, bz, 0, 0.18, 0.9, 34);
+  queueInst("edge", unitBoxGeo, tealGlowMat, bx + 8.2, 21.9, bz, 0, 0.1, 0.1, 34);
   [-16, 16].forEach(function (dz) {
     var ring = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.14, 10, 36),
       new THREE.MeshStandardMaterial({ color: 0x063b36, emissive: 0x12e6c8, emissiveIntensity: 0.55, roughness: 0.4 }));
     ring.position.set(bx - 2, 7.5, bz + dz);
     ring.rotation.y = 0.65;
     scene.add(ring);
-    var hub = glowSprite(0x12e6c8, 3.8, 0.13);
+    var hub = glowSprite(0x12e6c8, 3.8, 0.13, true);
     hub.position.set(bx - 2, 7.5, bz + dz); scene.add(hub);
     for (var sp = 0; sp < 6; sp++) {
-      var spoke = new THREE.Mesh(new THREE.BoxGeometry(0.09, 3.9, 0.09), poleMatShim());
-      spoke.position.set(bx - 2, 7.5, bz + dz);
-      spoke.rotation.x = sp * Math.PI / 6;
-      scene.add(spoke);
+      queueInst("ringSpoke", unitBoxGeo, ringSpokeMat,
+        bx - 2, 7.5, bz + dz, 0, 0.09, 3.9, 0.09, sp * Math.PI / 6, 0);
     }
   });
   for (var ct = 0; ct < 10; ct++) addTree(bx + rand(9, 22), bz + rand(-22, 22), Math.random() < 0.25, rand(0.9, 1.4));
@@ -2460,13 +2855,13 @@ function poleMatShim() {
     addTree(bx + rand(-24, 24), bz + rand(-24, 24), Math.random() < 0.75, rand(0.9, 1.55));
   }
   var lanternMat = new THREE.MeshStandardMaterial({ color: 0x554411, emissive: 0xffb45e, emissiveIntensity: 0.85 });
+  var lanternPostGeo = new THREE.CylinderGeometry(0.09, 0.12, 2.6, 7);
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
   for (var li = 0; li < 8; li++) {
     var lx = bx + rand(-22, 22), lz = bz + rand(-22, 22);
-    var post = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 2.6, 7), trunkMat);
-    post.position.set(lx, 1.3, lz); scene.add(post);
-    var lamp = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.7, 0.55), lanternMat);
-    lamp.position.set(lx, 2.9, lz); scene.add(lamp);
-    var gl = glowSprite(0xffb45e, 3.0, 0.17); gl.position.set(lx, 2.9, lz); scene.add(gl);
+    queueInst("lanternPost", lanternPostGeo, trunkMat, lx, 1.3, lz, 0);
+    queueInst("lanternLamp", unitBoxGeo, lanternMat, lx, 2.9, lz, 0, 0.55, 0.7, 0.55);
+    var gl = glowSprite(0xffb45e, 3.0, 0.17, true); gl.position.set(lx, 2.9, lz); scene.add(gl);
   }
 })();
 
@@ -2492,6 +2887,7 @@ buildTrees();
     else col.setHSL(0.36 + fxRand(-0.03, 0.03), 0.45, fxRand(0.16, 0.3));
     tufts.setColorAt(i, col);
   }
+  tufts.userData.noReflect = true; tufts.matrixAutoUpdate = false; tufts.updateMatrix();
   scene.add(tufts);
 })();
 
@@ -2511,7 +2907,7 @@ function addStreetlight(x, z, angle) {
   queueInst("slArm", slArmGeo, poleMat, p2[0], 7.55, p2[1], angle);
   queueInst("slHead", slHeadGeo, lampHeadMat, p3[0], 7.48, p3[1], angle);
   queueInst("slStrip", slStripGeo, poleMat, p4[0], 3.4, p4[1], angle);
-  var gl = glowSprite(0xffc98a, 3.3, 0.15); gl.position.set(p3[0], 7.45, p3[1]); scene.add(gl);
+  var gl = glowSprite(0xffc98a, 3.3, 0.15, true); gl.position.set(p3[0], 7.45, p3[1]); scene.add(gl);
   var fx = Math.sin(angle), fz = Math.cos(angle);
   /* warm pool of light on the ground under the lamp head */
   glowPoolQueue.push({ x: p3[0], z: p3[1], w: 7.5, d: 9.5, color: 0xffbe78,
@@ -2599,23 +2995,23 @@ function overheadSignTex() {
   });
 }
 var ohTex = overheadSignTex();
+var ohMat = new THREE.MeshStandardMaterial({ map: ohTex, emissive: 0xffffff, emissiveMap: ohTex, emissiveIntensity: 0.22, roughness: 0.55 });
+var gantryPoleGeo = new THREE.CylinderGeometry(0.2, 0.24, 8.4, 10);
 function addGantry(x, z, angle) {
-  var g = new THREE.Group();
+  var ca = Math.cos(angle), sa = Math.sin(angle);
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  if (!unitPlaneGeo) unitPlaneGeo = new THREE.PlaneGeometry(1, 1);
   [-10.4, 10.4].forEach(function (px) {
-    var pole = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.24, 8.4, 10), poleMat);
-    pole.position.set(px, 4.2, 0); pole.castShadow = true; g.add(pole);
+    queueInst("gantryPole", gantryPoleGeo, poleMat,
+      x + px * ca, 4.2, z - px * sa, angle);
+    propColliders.push({ x: x + px * ca, z: z - px * sa, r: 0.42 });
   });
-  var truss = new THREE.Mesh(new THREE.BoxGeometry(21.5, 0.45, 0.45), poleMat);
-  truss.position.y = 8.3; g.add(truss);
-  var mat = new THREE.MeshStandardMaterial({ map: ohTex, emissive: 0xffffff, emissiveMap: ohTex, emissiveIntensity: 0.22, roughness: 0.55 });
-  var sign = new THREE.Mesh(new THREE.BoxGeometry(11.5, 3.2, 0.22),
-    [signFrameMat, signFrameMat, signFrameMat, signFrameMat, mat, mat]);
-  sign.position.y = 6.5; g.add(sign);
-  g.position.set(x, 0, z); g.rotation.y = angle;
-  scene.add(g);
-  [-10.4, 10.4].forEach(function (lx) {
-    propColliders.push({ x: x + lx * Math.cos(angle), z: z - lx * Math.sin(angle), r: 0.42 });
-  });
+  queueInst("gantryTruss", unitBoxGeo, poleMat, x, 8.3, z, angle, 21.5, 0.45, 0.45);
+  queueInst("gantryFrame", unitBoxGeo, signFrameMat, x, 6.5, z, angle, 11.5, 3.2, 0.22);
+  queueInst("signGantry", unitPlaneGeo, ohMat,
+    x + 0.12 * sa, 6.5, z + 0.12 * ca, angle, 11.5, 3.2, 1);
+  queueInst("signGantry", unitPlaneGeo, ohMat,
+    x - 0.12 * sa, 6.5, z - 0.12 * ca, angle + Math.PI, 11.5, 3.2, 1);
 }
 addGantry(0, -58, 0);
 addGantry(0, 118, Math.PI);
@@ -2647,18 +3043,20 @@ var billboardDefs = [
 ];
 var bbSpots = [[-24, -88, 0.5], [100, -24, -Math.PI / 2], [-100, 52, Math.PI / 2],
   [24, 88, Math.PI + 0.4], [-176, -38, Math.PI / 2], [52, -176, 0]];
+var billboardPoleGeo = new THREE.CylinderGeometry(0.22, 0.28, 8, 8);
 bbSpots.forEach(function (spot, i) {
   var def = billboardDefs[i % billboardDefs.length];
   var tex = billboardTex(def[0], def[1], def[2], def[3]);
-  var g = new THREE.Group();
-  var pole = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 8, 8), poleMat);
-  pole.position.y = 4; g.add(pole);
   var mat = new THREE.MeshStandardMaterial({ map: tex, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.30, roughness: 0.55 });
-  var panel = new THREE.Mesh(new THREE.BoxGeometry(11, 6.2, 0.3),
-    [signFrameMat, signFrameMat, signFrameMat, signFrameMat, mat, mat]);
-  panel.position.y = 10.6; g.add(panel);
-  g.position.set(spot[0], 0, spot[1]); g.rotation.y = spot[2];
-  scene.add(g);
+  var ca = Math.cos(spot[2]), sa = Math.sin(spot[2]);
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  if (!unitPlaneGeo) unitPlaneGeo = new THREE.PlaneGeometry(1, 1);
+  queueInst("billboardPole", billboardPoleGeo, poleMat, spot[0], 4, spot[1], spot[2]);
+  queueInst("billboardFrame", unitBoxGeo, signFrameMat, spot[0], 10.6, spot[1], spot[2], 11, 6.2, 0.3);
+  queueInst("signBillboard" + i, unitPlaneGeo, mat,
+    spot[0] + 0.16 * sa, 10.6, spot[1] + 0.16 * ca, spot[2], 11, 6.2, 1);
+  queueInst("signBillboard" + i, unitPlaneGeo, mat,
+    spot[0] - 0.16 * sa, 10.6, spot[1] - 0.16 * ca, spot[2] + Math.PI, 11, 6.2, 1);
   colliders.push({ minX: spot[0] - 0.6, maxX: spot[0] + 0.6, minZ: spot[1] - 0.6, maxZ: spot[1] + 0.6 });
 });
 
@@ -2678,29 +3076,28 @@ for (var vi = 0; vi < 26; vi++) {
   var vx = pick(ROADS) + pick([-11.4, 11.4]) + rand(-0.4, 0.4);
   var vz = rand(-BOUND + 14, BOUND - 14);
   if (ROADS.some(function (r) { return Math.abs(vz - r) < 14; })) continue;
-  var vend = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.95, 0.75), pick(vendMats));
-  vend.position.set(vx, 0.98, vz);
-  vend.rotation.y = vx > pick(ROADS) ? 0 : 0;
-  vend.castShadow = true; scene.add(vend);
-  var vgl = glowSprite(0xbfe6ff, 2.4, 0.10); vgl.position.set(vx, 1.2, vz); scene.add(vgl);
+  var vendMat = pick(vendMats);
+  var vendRot = vx > pick(ROADS) ? 0 : 0;
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  queueInst("vend" + vendMat.uuid, unitBoxGeo, vendMat, vx, 0.98, vz, vendRot, 1.15, 1.95, 0.75);
+  var vgl = glowSprite(0xbfe6ff, 2.4, 0.10, true); vgl.position.set(vx, 1.2, vz); scene.add(vgl);
 }
 var barrierMat = new THREE.MeshStandardMaterial({ color: 0xe8ecf2, roughness: 0.6 });
 var barrierStripe = new THREE.MeshStandardMaterial({ color: 0xd8232e, emissive: 0x7a0d16, emissiveIntensity: 0.20, roughness: 0.6 });
 function addBarrier(x, z, angle) {
-  var g = new THREE.Group();
-  var bar = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.5, 0.14), barrierMat);
-  bar.position.y = 0.75; bar.castShadow = true; g.add(bar);
+  var ca = Math.cos(angle), sa = Math.sin(angle);
+  if (!unitBoxGeo) unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  queueInst("barrierBar", unitBoxGeo, barrierMat, x, 0.75, z, angle, 2.4, 0.5, 0.14);
   [-0.8, 0, 0.8].forEach(function (ox) {
-    var st = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.52, 0.16), barrierStripe);
-    st.position.set(ox, 0.75, 0); st.rotation.z = 0.5; g.add(st);
+    queueInst("barrierStripe", unitBoxGeo, barrierStripe,
+      x + ox * ca, 0.75, z - ox * sa, angle, 0.42, 0.52, 0.16, 0, 0.5);
   });
   [-1, 1].forEach(function (s) {
-    var leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.75, 0.5), poleMat);
-    leg.position.set(s * 1.05, 0.37, 0); g.add(leg);
+    queueInst("barrierLeg", unitBoxGeo, poleMat,
+      x + s * 1.05 * ca, 0.37, z - s * 1.05 * sa, angle, 0.12, 0.75, 0.5);
   });
-  var lamp = glowSprite(0xffa500, 1.4, 0.36); lamp.position.set(0, 1.25, 0); g.add(lamp);
-  g.position.set(x, 0, z); g.rotation.y = angle;
-  scene.add(g);
+  var lamp = glowSprite(0xffa500, 1.4, 0.36, true);
+  lamp.position.set(x, 1.25, z); scene.add(lamp);
 }
 for (var bai = 0; bai < 16; bai++) {
   var bx2 = pick(ROADS) + pick([-10.8, 10.8]);
@@ -2831,6 +3228,7 @@ for (var bai = 0; bai < 16; bai++) {
 
 buildInstQueues();
 buildStreaks();
+buildStaticGlows();
 
 /* Mirrored sign decals in the standing water: the sign's own texture,
    flipped onto the road, stretched toward the street and broken up by
@@ -2856,18 +3254,31 @@ buildStreaks();
   fadeTex.colorSpace = THREE.NoColorSpace;
   var byTex = {};
   signMirrorSpecs.forEach(function (s) {
-    if (!byTex[s.tex.uuid]) byTex[s.tex.uuid] = { tex: s.tex, list: [] };
-    byTex[s.tex.uuid].list.push(s);
+    if (!byTex[s.kind]) byTex[s.kind] = { kind: s.kind, list: [] };
+    byTex[s.kind].list.push(s);
   });
   signMirrorSpecs = [];
+  /* one instanced mesh per sign atlas, city-wide */
   var dummy = new THREE.Object3D();
   dummy.rotation.order = "YXZ";
   Object.keys(byTex).forEach(function (key) {
     var group = byTex[key];
-    var inst = new THREE.InstancedMesh(streakGeo, new THREE.MeshBasicMaterial({
-      map: group.tex, alphaMap: fadeTex, transparent: true, opacity: 0.12,
+    var mirrorMat = new THREE.MeshBasicMaterial({
+      map: signAtlas(group.kind).tex, alphaMap: fadeTex, transparent: true, opacity: 0.12,
       depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4,
-      polygonOffsetUnits: -4, blending: THREE.AdditiveBlending }), group.list.length);
+      polygonOffsetUnits: -4, blending: THREE.AdditiveBlending });
+    mirrorMat.onBeforeCompile = function (shader) {
+      shader.vertexShader = "attribute vec4 aUvRect;\n" + shader.vertexShader.replace(
+        "#include <uv_vertex>",
+        "#include <uv_vertex>\nvMapUv = aUvRect.xy + vMapUv * aUvRect.zw;");
+    };
+    mirrorMat.customProgramCacheKey = function () { return "signMirrorAtlas"; };
+    var inst = new THREE.InstancedMesh(streakGeo.clone(), mirrorMat, group.list.length);
+    var uvRect = new Float32Array(group.list.length * 4);
+    group.list.forEach(function (s, i) { uvRect.set(s.uvRect, i * 4); });
+    inst.geometry.setAttribute("aUvRect",
+      new THREE.InstancedBufferAttribute(uvRect, 4));
+    inst.name = "signMirror";
     group.list.forEach(function (s, i) {
       var fx = Math.sin(s.rotY), fz = Math.cos(s.rotY);
       var len = clamp(s.h * 2.6, 8, 16);
@@ -2878,6 +3289,9 @@ buildStreaks();
       inst.setMatrixAt(i, dummy.matrix);
     });
     inst.renderOrder = 4;
+    inst.matrixAutoUpdate = false;
+    inst.updateMatrix();
+    inst.userData.noReflect = true;
     scene.add(inst);
   });
 })();
@@ -2900,13 +3314,11 @@ var ledMat = new THREE.MeshStandardMaterial({ color: 0x7a0010, emissive: 0xff002
 var tealStripMat = new THREE.MeshStandardMaterial({ color: 0x063b36, emissive: 0x12e6c8, emissiveIntensity: 0.8, roughness: 0.4 });
 var trimMat = new THREE.MeshStandardMaterial({ color: 0x101218, roughness: 0.55, metalness: 0.4 });
 var carbonMat = new THREE.MeshPhysicalMaterial({ map: carbonTex, color: 0xb9c0c9,
-  normalMap: lowPower ? null : carbonPBR.normal, normalScale: new THREE.Vector2(0.6, 0.6),
-  bumpMap: lowPower ? null : carbonPBR.height, bumpScale: 0.12,
+  normalMap: lowPower ? null : carbonPBR.normal, normalScale: new THREE.Vector2(0.7, 0.7),
   roughness: 0.3, metalness: 0.3, clearcoat: 0.8, clearcoatRoughness: 0.12, envMapIntensity: 1.5 });
 var chromeMat = new THREE.MeshStandardMaterial({ color: 0xc9d4e2, metalness: 0.85, roughness: 0.2, envMapIntensity: 2.2 });
 var tyreMat = new THREE.MeshStandardMaterial({ color: 0x0a0b0e, roughness: 0.92,
-  normalMap: lowPower ? null : tyrePBR.normal, normalScale: new THREE.Vector2(0.9, 0.9),
-  bumpMap: lowPower ? null : tyrePBR.height, bumpScale: 0.25 });
+  normalMap: lowPower ? null : tyrePBR.normal, normalScale: new THREE.Vector2(1.0, 1.0) });
 var headMat = new THREE.MeshStandardMaterial({ color: 0xeaf6ff, emissive: 0xcfeaff, emissiveIntensity: 1.6 });
 var tailMat = new THREE.MeshStandardMaterial({ color: 0x55000d, emissive: 0xe80020, emissiveIntensity: 0.75 });
 var plateTex = canvasTex(256, 128, function (g, w, h) {
@@ -4008,19 +4420,37 @@ function buildCarInstance(def, template, opts) {
     matCache[m.uuid] = c;
     return c;
   }
+  var tmpScale = new THREE.Vector3();
+  function meshRadius(o) {
+    var g = o.geometry;
+    if (!g) return 0;
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    o.getWorldScale(tmpScale);
+    return g.boundingSphere.radius *
+      Math.max(Math.abs(tmpScale.x), Math.abs(tmpScale.y), Math.abs(tmpScale.z));
+  }
   inner.traverse(function (o) {
-    var tag = /^WHEEL_(FL|FR|RL|RR)$/.test(o.name || "") ? o.name : null;
-    if (tag && o.isMesh) {
-      (wheelParts[tag] = wheelParts[tag] || []).push(o);
-    }
     if (!o.isMesh) return;
-    if (!tag) bodyMeshes.push(o);
+    var tag = /^WHEEL_(FL|FR|RL|RR)$/.test(o.name || "") ? o.name : null;
     o.material = Array.isArray(o.material)
       ? o.material.map(instanceMat) : instanceMat(o.material);
+    var mats2 = Array.isArray(o.material) ? o.material : [o.material];
+    var emissive = mats2.some(function (mm) {
+      return mm && mm.emissiveIntensity > 0.8;
+    });
+    var radius = meshRadius(o);
+    /* far LOD: sub-9 cm trim (badges, bolts, handles) is invisible
+       past the 52 m crossfade in rain and fog — drop it outright */
+    if (opts.far && radius < 0.09 && !emissive) { o.visible = false; return; }
+    if (tag) (wheelParts[tag] = wheelParts[tag] || []).push(o);
+    else bodyMeshes.push(o);
     o.castShadow = !!opts.player && !softwareGL;
     o.receiveShadow = true;
-    if (opts.reflect !== false) o.layers.enable(1);   /* wet-road mirror */
-    var mats2 = Array.isArray(o.material) ? o.material : [o.material];
+    /* wet-road mirror: body panels and lamps only. Mirroring every
+       bolt and interior trim of every NPC was a second full traffic
+       render inside the reflection pass. */
+    if (opts.reflect !== false && (radius > 0.5 || emissive))
+      o.layers.enable(1);
     mats2.forEach(function (mm) {
       if (mm && mm.userData.baseOpacity === undefined)
         mm.userData.baseOpacity = mm.opacity === undefined ? 1 : mm.opacity;
@@ -4104,7 +4534,9 @@ function buildCarInstance(def, template, opts) {
       var mesh2 = new THREE.Mesh(geo2, g.mat);
       mesh2.castShadow = !!opts.player && !softwareGL;
       mesh2.receiveShadow = true;
-      if (opts.reflect !== false) mesh2.layers.enable(1);
+      if (opts.reflect !== false &&
+          (geo2.boundingSphere.radius > 0.5 || g.mat.emissiveIntensity > 0.8))
+        mesh2.layers.enable(1);
       mesh2.frustumCulled = true;
       wrap.add(mesh2);
       merged.push(mesh2);
@@ -4158,9 +4590,19 @@ function setInstanceOpacity(inst, k) {
     mats.forEach(function (m) {
       if (!m) return;
       var base = m.userData.baseOpacity === undefined ? 1 : m.userData.baseOpacity;
-      m.transparent = true;
-      m.opacity = base * k;
-      m.depthWrite = k > 0.97 && base > 0.97;
+      if (k >= 0.999 && base >= 0.999) {
+        /* Fully opaque again: leave the transparent pass entirely.
+           Leaving transparent=true after a crossfade kept every NPC
+           sorted, blended and depth-write-off for the rest of the
+           drive — a standing overdraw tax in traffic. */
+        m.transparent = false;
+        m.opacity = base;
+        m.depthWrite = true;
+      } else {
+        m.transparent = true;
+        m.opacity = base * k;
+        m.depthWrite = k > 0.97 && base > 0.97;
+      }
     });
   });
 }
@@ -4918,7 +5360,7 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
     { player: false, cloneAll: true, noFx: true, reflect: true });
   var far = farTemplate && farTemplate !== template
     ? buildCarInstance(def, farTemplate,
-        { player: false, cloneAll: true, noFx: true, reflect: false })
+        { player: false, cloneAll: true, noFx: true, reflect: false, far: true })
     : null;
   var tint = pick(TRAFFIC_COLORS);
   if (!def.cyber) {
@@ -4988,7 +5430,17 @@ function spawnParkedCar(def, template) {
   }
 }
 /* Stream NPC templates in one at a time; spawn queued cars as each
-   model arrives. Parked cars fill in from the same templates. */
+   model arrives. Parked cars fill in from the same templates.
+   Builds are staggered one per frame (see animate): building three
+   Teslas (near + far LOD, geometry merge included) inside one
+   promise tick was a visible hitch, worst mid-street. */
+var spawnJobs = [];
+function processSpawnJob() {
+  var job = spawnJobs.shift();
+  if (!job) return;
+  if (job.parked) spawnParkedCar(job.def, job.template);
+  else spawnTrafficCar(job.def, job.template, job.staged, job.farTemplate);
+}
 (function streamNpcCars() {
   var order = ["tesla", "c7pre", "porsche959", "elise", "stingray", "zr1", "cyber"];
   var parkedWanted = lowPower ? 5 : 11, parkedMade = 0;
@@ -5003,13 +5455,14 @@ function spawnParkedCar(def, template) {
       npcTemplates[def.id] = template;
       for (var i = npcSpawnQueue.length - 1; i >= 0; i--) {
         if (npcSpawnQueue[i].defId === def.id) {
-          spawnTrafficCar(def, template, npcSpawnQueue[i].staged, farTemplate);
+          spawnJobs.push({ def: def, template: template,
+            staged: npcSpawnQueue[i].staged, farTemplate: farTemplate });
           npcSpawnQueue.splice(i, 1);
         }
       }
       while (parkedMade < parkedWanted && def.id !== "cyber" &&
              parkedMade < (idx) * 3) {
-        spawnParkedCar(def, template);
+        spawnJobs.push({ def: def, template: template, parked: true });
         parkedMade++;
       }
       setTimeout(next, 60);
@@ -5029,43 +5482,58 @@ var coatMats = [0x2a3242, 0x5e2438, 0x1f4d3a, 0x6b5a2a, 0x3a2a5e, 0x74331f, 0x24
 var umbrellaMats = [0x9e2a34, 0x2a6a96, 0xc2a24e, 0xb57e94, 0x2a7a62, 0xc9cdd2, 0x5e4a8e].map(function (c) {
   return new THREE.MeshStandardMaterial({ color: c, roughness: 0.62, side: THREE.DoubleSide });
 });
+var pedGeos = {
+  body: new THREE.CapsuleGeometry(0.21, 0.62, 4, 10),
+  head: new THREE.SphereGeometry(0.16, 12, 10),
+  hair: new THREE.SphereGeometry(0.165, 12, 8, 0, Math.PI * 2, 0, 1.5),
+  leg: new THREE.CapsuleGeometry(0.075, 0.52, 3, 8),
+  arm: new THREE.CapsuleGeometry(0.06, 0.44, 3, 8),
+  shaft: new THREE.CylinderGeometry(0.018, 0.018, 0.95, 6),
+  canopy: new THREE.ConeGeometry(0.78, 0.34, 10, 1, true),
+  shadow: new THREE.PlaneGeometry(0.85, 0.85)
+};
+var pedLegMat = new THREE.MeshStandardMaterial({ color: 0x1c1f28, roughness: 0.9 });
+var pedHairMats = [0x14100c, 0x2e1c10, 0x4a3420].map(function (c) {
+  return new THREE.MeshStandardMaterial({ color: c, roughness: 0.9 });
+});
+var pedShadowMat = new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000,
+  transparent: true, opacity: 0.42, depthWrite: false });
 function makePedestrian() {
   var g = new THREE.Group();
   var coat = pick(coatMats);
-  var body = new THREE.Mesh(new THREE.CapsuleGeometry(0.21, 0.62, 4, 10), coat);
+  var body = new THREE.Mesh(pedGeos.body, coat);
   body.position.y = 0.95; body.castShadow = true; g.add(body);
-  var head = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), pick(skinMats));
+  var head = new THREE.Mesh(pedGeos.head, pick(skinMats));
   head.position.y = 1.62; g.add(head);
-  var hair = new THREE.Mesh(new THREE.SphereGeometry(0.165, 12, 8, 0, Math.PI * 2, 0, 1.5),
-    new THREE.MeshStandardMaterial({ color: pick([0x14100c, 0x2e1c10, 0x4a3420]), roughness: 0.9 }));
+  var hair = new THREE.Mesh(pedGeos.hair, pick(pedHairMats));
   hair.position.y = 1.65; g.add(hair);
   var legs = [], arms = [];
   [-0.11, 0.11].forEach(function (lx) {
     var hip = new THREE.Group(); hip.position.set(lx, 0.82, 0);
-    var leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.52, 3, 8),
-      new THREE.MeshStandardMaterial({ color: 0x1c1f28, roughness: 0.9 }));
+    var leg = new THREE.Mesh(pedGeos.leg, pedLegMat);
     leg.position.y = -0.38; hip.add(leg); g.add(hip); legs.push(hip);
   });
   [-0.27, 0.27].forEach(function (ax) {
     var shoulder = new THREE.Group(); shoulder.position.set(ax, 1.34, 0);
-    var armMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.06, 0.44, 3, 8), coat);
+    var armMesh = new THREE.Mesh(pedGeos.arm, coat);
     armMesh.position.y = -0.3; shoulder.add(armMesh); g.add(shoulder); arms.push(shoulder);
   });
   arms[1].rotation.z = -0.85; arms[1].rotation.x = -0.35;   /* umbrella arm, raised */
-  var shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.95, 6), chromeMat);
+  var shaft = new THREE.Mesh(pedGeos.shaft, chromeMat);
   shaft.position.set(0.42, 1.78, 0.05); shaft.rotation.z = 0.12; g.add(shaft);
-  var canopy = new THREE.Mesh(new THREE.ConeGeometry(0.78, 0.34, 10, 1, true), pick(umbrellaMats));
+  var canopy = new THREE.Mesh(pedGeos.canopy, pick(umbrellaMats));
   canopy.position.set(0.48, 2.18, 0.05); canopy.rotation.z = 0.12;
   canopy.castShadow = true; g.add(canopy);
-  var pedShadow = new THREE.Mesh(new THREE.PlaneGeometry(0.85, 0.85),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000, transparent: true,
-      opacity: 0.42, depthWrite: false }));
+  var pedShadow = new THREE.Mesh(pedGeos.shadow, pedShadowMat);
   pedShadow.rotation.x = -Math.PI / 2; pedShadow.position.y = 0.03;
   pedShadow.renderOrder = 6; g.add(pedShadow);
   g.userData.legs = legs;
   g.userData.arms = arms;
   g.userData.head = head;
   g.userData.body = body;
+  /* small parts hidden past ~48 m: body + umbrella carry the read */
+  g.userData.detail = [head, hair, shaft, legs[0], legs[1], arms[0], arms[1]];
+  g.userData.detailShown = true;
   return g;
 }
 function sidewalkLoopPoint(bx, bz, t) {
@@ -5329,8 +5797,9 @@ function collide() {
   var speed = Math.hypot(vel.x, vel.z);
 
   /* buildings / walls: slide along the face, never stick inside */
-  for (var i = 0; i < colliders.length; i++) {
-    var c = colliders[i];
+  var nearBuildings = collidersAt(px, pz);
+  for (var i = 0; i < nearBuildings.length; i++) {
+    var c = colliders[nearBuildings[i]];
     var cx = (c.minX + c.maxX) / 2, cz = (c.minZ + c.maxZ) / 2;
     var hw = (c.maxX - c.minX) / 2, hl = (c.maxZ - c.minZ) / 2;
     if (Math.abs(px - cx) > hw + pHL + 1 || Math.abs(pz - cz) > hl + pHL + 1) continue;
@@ -5350,8 +5819,15 @@ function collide() {
     }
   }
   /* round props: poles, trees, gantry legs */
-  for (var pi = 0; pi < propColliders.length; pi++) {
-    var pr = propColliders[pi];
+  var pcx = Math.floor(px / GRID_CELL), pcz = Math.floor(pz / GRID_CELL);
+  var nearProps = [];
+  for (var pgx = pcx - 1; pgx <= pcx + 1; pgx++)
+    for (var pgz = pcz - 1; pgz <= pcz + 1; pgz++) {
+      var cellProps = propGrid[gridKey(pgx, pgz)];
+      if (cellProps) nearProps.push.apply(nearProps, cellProps);
+    }
+  for (var pi = 0; pi < nearProps.length; pi++) {
+    var pr = propColliders[nearProps[pi]];
     var dx = pr.x - px, dz = pr.z - pz;
     if (dx * dx + dz * dz > 16) continue;
     var rx = Math.cos(heading), rz = -Math.sin(heading);
@@ -5595,7 +6071,8 @@ function stepTraffic(dt) {
     }
     traffic.forEach(function (o) {
       if (o === t) return;
-      if (Math.hypot(o.x - aheadX, o.z - aheadZ) < 5.5)
+      var odx = o.x - aheadX, odz = o.z - aheadZ;
+      if (odx * odx + odz * odz < 30.25)
         targetSpeed = Math.min(targetSpeed, o.speed * 0.85);
     });
     if (t.brakeTimer > 0) { t.brakeTimer -= dt; targetSpeed = Math.min(targetSpeed, 1.5); }
@@ -5609,8 +6086,9 @@ function stepTraffic(dt) {
     t.x += fx * t.speed * dt + latX * t.swerveVel * dt;
     t.z += fz * t.speed * dt + latZ * t.swerveVel * dt;
     /* never end up inside a building after a shove */
-    for (var ci = 0; ci < colliders.length; ci++) {
-      var c = colliders[ci];
+    var nearC = collidersAt(t.x, t.z);
+    for (var ci = 0; ci < nearC.length; ci++) {
+      var c = colliders[nearC[ci]];
       if (t.x > c.minX - 1 && t.x < c.maxX + 1 && t.z > c.minZ - 1 && t.z < c.maxZ + 1) {
         var pushL = t.x - (c.minX - 1), pushR = (c.maxX + 1) - t.x;
         var pushD = t.z - (c.minZ - 1), pushU = (c.maxZ + 1) - t.z;
@@ -5698,10 +6176,20 @@ function stepTraffic(dt) {
   }
 }
 
+var pedFrame = 0;
 function stepPedestrians(dt, time) {
   var playerSpeed = Math.hypot(vel.x, vel.z);
-  pedestrians.forEach(function (w) {
-    w.t = (w.t + w.speed * dt + 4) % 4;
+  pedFrame++;
+  pedestrians.forEach(function (w, wi) {
+    /* far walkers update every third frame with accumulated dt:
+       their limb swing is invisible at that range, the CPU is not */
+    w.acc = (w.acc || 0) + dt;
+    var approxDx = w.obj.position.x - camera.position.x;
+    var approxDz = w.obj.position.z - camera.position.z;
+    var approxD2 = approxDx * approxDx + approxDz * approxDz;
+    if (approxD2 > 4900 && (pedFrame + wi) % 3 !== 0) return;
+    var wdt = w.acc; w.acc = 0;
+    w.t = (w.t + w.speed * wdt + 4) % 4;
     var p = sidewalkLoopPoint(w.bx, w.bz, w.t);
     var bob = Math.abs(Math.sin(time * 6.5 + w.phase)) * 0.045;
     /* dodge: leap sideways (never graphic) when a car bears down */
@@ -5710,17 +6198,25 @@ function stepPedestrians(dt, time) {
     var pd = Math.hypot(pdx, pdz);
     if (pd < 8 && playerSpeed > 6) {
       var away = 1 / Math.max(pd, 0.1);
-      w.dodgeX = clamp(w.dodgeX + pdx * away * dt * 14, -2.4, 2.4);
-      w.dodgeZ = clamp(w.dodgeZ + pdz * away * dt * 14, -2.4, 2.4);
+      w.dodgeX = clamp(w.dodgeX + pdx * away * wdt * 14, -2.4, 2.4);
+      w.dodgeZ = clamp(w.dodgeZ + pdz * away * wdt * 14, -2.4, 2.4);
       if (pd < 4.5) w.hop = 0.45;
     } else {
-      w.dodgeX *= Math.exp(-2.2 * dt);
-      w.dodgeZ *= Math.exp(-2.2 * dt);
+      w.dodgeX *= Math.exp(-2.2 * wdt);
+      w.dodgeZ *= Math.exp(-2.2 * wdt);
     }
-    w.hop = Math.max(0, w.hop - dt);
+    w.hop = Math.max(0, w.hop - wdt);
     var hopY = w.hop > 0 ? Math.sin((0.45 - w.hop) / 0.45 * Math.PI) * 0.42 : 0;
     w.obj.position.set(p.x + w.dodgeX, 0.22 + bob + hopY, p.z + w.dodgeZ);
-    w.obj.visible = Math.hypot(p.x - camera.position.x, p.z - camera.position.z) < 105;
+    var camDx = p.x - camera.position.x, camDz = p.z - camera.position.z;
+    var camD2 = camDx * camDx + camDz * camDz;
+    w.obj.visible = camD2 < 11025;
+    if (!w.obj.visible) return;
+    var showDetail = camD2 < 2304;
+    if (showDetail !== w.obj.userData.detailShown) {
+      w.obj.userData.detailShown = showDetail;
+      w.obj.userData.detail.forEach(function (part) { part.visible = showDetail; });
+    }
     var dirx = p.dx * Math.sign(w.speed), dirz = p.dz * Math.sign(w.speed);
     w.obj.rotation.y = Math.atan2(dirx, dirz);
     var swing = Math.sin(time * 6.5 + w.phase) * 0.55;
@@ -5896,6 +6392,18 @@ var clock = new THREE.Clock();
 var bootTime = performance.now();
 var elapsed = 0, tlTimer = 0, tlPhase = 0, mmTimer = 0;
 var fpsAccum = 0, fpsFrames = 0, qualityLevel = 0, slowStreak = 0, bloomTarget = 0.16;
+var frameCount = 0;
+/* Dynamic resolution safety net: pixel ratio eases down in small
+   steps only while frame time is over budget (densest interior
+   streets) and recovers at the edge — hysteresis both ways, at most
+   one step per 1.2 s so target reallocations never hitch. Cars,
+   textures, LOD0 and effects are never touched by this. */
+var dynPR = basePR, dynTimer = 0, frameEma = 16.7;
+function applyPixelRatio(pr) {
+  dynPR = pr;
+  renderer.setPixelRatio(pr);
+  if (composer) composer.setPixelRatio(pr);
+}
 setTrafficPhase(0);
 player.position.set(px, 0, pz);
 /* Choose what the wet road mirrors: buildings, signs, trees, cars, sky,
@@ -5929,6 +6437,7 @@ if (reflectEnabled) {
   });
   cockpit.traverse(function (o) { o.layers.set(0); });
 }
+buildColliderGrid();
 drawSpeedo(0); drawMinimap();
 
 function animate() {
@@ -5944,9 +6453,19 @@ function animate() {
     player.position.set(px, 0, pz);
     player.rotation.y = heading;
   }
+  frameCount++;
+  processSpawnJob();
   stepTraffic(dt);
   stepPedestrians(dt, elapsed);
-  updateSectorVisibility(dt);
+  updateSectorVisibility();
+  if (frameCount % 20 === 0) {
+    /* parked cars: distance visibility (they were always drawn) */
+    for (var pki = 0; pki < parkedCars.length; pki++) {
+      var pk = parkedCars[pki];
+      var pkDx = pk.x - px, pkDz = pk.z - pz;
+      pk.obj.visible = pkDx * pkDx + pkDz * pkDz < 36100;
+    }
+  }
   updateSpray(dt);
   updateSparks(dt);
   if (!reducedMotion) updateWake(dt);
@@ -5961,10 +6480,7 @@ function animate() {
     ru.uBrake.value += ((input.brake ? 1 : 0) - ru.uBrake.value) * Math.min(1, dt * 10);
     ru.uRoll.value = player.rotation.z;
   }
-  hazeGroup.children.forEach(function (hz) {
-    hz.position.x += hz.userData.drift * (0.55 + rainState.gust * 1.15) * dt;
-    if (hz.position.x > 215) hz.position.x = -215;
-  });
+  if (hazeUniforms) hazeUniforms.uDriftTime.value += dt * (0.55 + rainState.gust * 1.15);
   if (gradePass) {
     var blurK = reducedMotion ? 0 : clamp((Math.abs(vf) - 16) / 46, 0, 1);
     gradePass.uniforms.uBlur.value = blurK * blurK * 0.016 * (qualityLevel > 0 ? 0.5 : 1);
@@ -5973,11 +6489,9 @@ function animate() {
     bloomPass.strength += (bloomTarget - bloomPass.strength) * Math.min(1, dt * 1.5);
 
 
-  /* a few dim signs flicker almost imperceptibly, like real neon */
-  flickerMats.forEach(function (m, fi) {
-    var n = Math.sin(elapsed * 23 + fi * 17.3) * Math.sin(elapsed * 7.1 + fi * 5.7);
-    m.emissiveIntensity = m.userData.baseEmissive * (n > 0.86 ? 0.55 : 0.94 + n * 0.05);
-  });
+  /* a few dim signs flicker almost imperceptibly, like real neon
+     (per-instance phase in the atlas shader) */
+  signFlickerUniform.value = elapsed;
   /* waterfall scroll */
   waterfallMats.forEach(function (m) { m.map.offset.y -= dt * 0.85; });
 
@@ -6025,8 +6539,8 @@ function animate() {
   mmTimer += dt;
   if (mmTimer > 0.12) { mmTimer = 0; drawMinimap(); }
 
-  /* audio follows the car */
-  if (audio.ctx && !audio.muted) {
+  /* audio follows the car (20 Hz is plenty for smoothed params) */
+  if (audio.ctx && !audio.muted && frameCount % 3 === 0) {
     var rpm = clamp(Math.abs(vf) / carStats.top, 0, 1);
     var freq = carStats.ev ? 160 + rpm * 980 + (input.gas ? 40 : 0)
                            : 52 + rpm * 210 + (input.gas ? 14 : 0);
@@ -6047,7 +6561,12 @@ function animate() {
     audio.drift.gain.gain.setTargetAtTime(driftAmount * 0.11, audio.ctx.currentTime, 0.05);
   }
 
-  renderer.shadowMap.needsUpdate = true;
+  /* Shadow map at half rate: casters are buildings/trees (static)
+     plus the player car, whose contact blob carries the grounding.
+     A one-frame shadow lag is invisible; a full caster re-render
+     every frame inside the city was not. */
+  if (frameCount % 2 === 0) renderer.shadowMap.needsUpdate = true;
+  renderer.info.reset();
   if (composer) composer.render(); else renderer.render(scene, camera);
   if (!window.__game) {
     window.__game = {
@@ -6061,36 +6580,72 @@ function animate() {
       get garageOpen() { return garageOpen; }
     };
   }
-  window.__renderStats = {
-    calls: renderer.info.render.calls,
-    triangles: renderer.info.render.triangles,
-    sectorsVisible: sectorChunks.filter(function (c) { return c.visible; }).length,
-    sectorsTotal: sectorChunks.length,
-    traffic: traffic.length
-  };
+  if (frameCount % 15 === 1) {
+    window.__renderStats = {
+      calls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      sectorsVisible: Math.max(0, sectorsShown),
+      sectorsTotal: sectorChunks.length,
+      traffic: traffic.length,
+      pixelRatio: dynPR, qualityLevel: qualityLevel,
+      chunkBreakdown: (function () {
+        var by = {};
+        sectorChunks.forEach(function (c) {
+          var n = c.name || "?";
+          if (!by[n]) by[n] = [0, 0];
+          by[n][0]++; if (c.visible) by[n][1]++;
+        });
+        return Object.keys(by).map(function (n) {
+          return n + ":" + by[n][1] + "/" + by[n][0];
+        }).sort(function (a, b) {
+          return parseInt(b.split(":")[1]) - parseInt(a.split(":")[1]);
+        }).slice(0, 30).join(" ");
+      })()
+    };
+  }
 
-  /* Adaptive quality with hysteresis: ignore the load/compile warmup,
-     require two consecutive slow windows before stepping down, and step
-     down at most once per level — no tier oscillation, no popping.
-     The mirror keeps rendering every frame at L1 (smaller target only);
-     changing its cadence was what made the reflection judder. */
-  if (rawDt > 0 && performance.now() - bootTime > 5000) { fpsAccum += rawDt; fpsFrames++; }
+  /* Adaptive quality with hysteresis: ignore the load/compile warmup.
+     Dynamic resolution absorbs ordinary interior-street load and
+     recovers afterwards; the quality tiers below are a last resort
+     for sustained sub-24 fps, require two consecutive slow windows,
+     and step down at most once per level — no oscillation, no
+     popping. The mirror keeps rendering every frame at L1 (smaller
+     target only); changing its cadence was what made the reflection
+     judder. */
+  if (rawDt > 0 && performance.now() - bootTime > 4000) {
+    frameEma += (Math.min(rawDt * 1000, 100) - frameEma) * 0.05;
+    fpsAccum += rawDt; fpsFrames++;
+    dynTimer += rawDt;
+    if (!lowPower && dynTimer > 1.2) {
+      dynTimer = 0;
+      var prCap = qualityLevel === 0 ? basePR
+                : qualityLevel === 1 ? Math.min(basePR, 1.2) : 1;
+      var prFloor = Math.max(0.72, basePR * 0.62);
+      if (frameEma > 19.5 && dynPR > prFloor + 0.001) {
+        applyPixelRatio(Math.max(prFloor, dynPR - 0.08));
+      } else if (frameEma < 13.5 && dynPR < prCap - 0.001) {
+        applyPixelRatio(Math.min(prCap, dynPR + 0.06));
+      }
+    }
+  }
   if (fpsAccum > 1.8) {
     var fps = fpsFrames / fpsAccum;
     fpsAccum = 0; fpsFrames = 0;
-    var slowLimit = qualityLevel === 0 ? 36 : 27;
+    var slowLimit = qualityLevel === 0 ? 24 : 20;
     slowStreak = fps < slowLimit ? slowStreak + 1 : 0;
     if (slowStreak >= 2 && qualityLevel === 0) {
       qualityLevel = 1; slowStreak = 0;
       cloudMesh.visible = false;
       hazeGroup.visible = false;
-      lodDetailDist = 105; lodMidDist = 190;
+      lodDetailDist = 92; lodMidDist = 168;
       rainUniforms.uDensity.value = 0.55;
       splashUniforms.uDensity.value = 0.55;
       mistUniforms.uDensity.value = 0.5;
       bloomTarget = 0.11;
       reflectScale *= 0.82; sizeReflectRT();
-      renderer.setPixelRatio(lowPower ? 0.6 : Math.min(basePR, 1.2));
+      if (!lowPower && dynPR > Math.min(basePR, 1.2))
+        applyPixelRatio(Math.min(basePR, 1.2));
+      if (lowPower) renderer.setPixelRatio(0.6);
       if (composer) composer.setSize(window.innerWidth, window.innerHeight);
     } else if (slowStreak >= 2 && qualityLevel === 1) {
       qualityLevel = 2; slowStreak = 0;
@@ -6099,13 +6654,14 @@ function animate() {
          stays (dropping it popped tone mapping); only bloom turns off,
          and the mirror reprojects smoothly at half cadence. */
       if (bloomPass) bloomPass.enabled = false;
-      lodDetailDist = 70; lodMidDist = 140;
+      lodDetailDist = 62; lodMidDist = 122;
       rainUniforms.uDensity.value = 0.34;
       splashUniforms.uDensity.value = 0.35;
       mist.visible = false;
       reflectEvery = lowPower ? 6 : 2;
       reflectScale *= 0.8; sizeReflectRT();
-      renderer.setPixelRatio(lowPower ? 0.55 : 1);
+      if (!lowPower && dynPR > 1) applyPixelRatio(1);
+      if (lowPower) renderer.setPixelRatio(0.55);
       if (composer) composer.setSize(window.innerWidth, window.innerHeight);
     }
   }
