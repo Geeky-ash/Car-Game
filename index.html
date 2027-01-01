@@ -252,12 +252,27 @@
     #garage-cards { grid-template-columns:repeat(3,1fr); }
     .car-card { min-height:104px; }
   }
-  @media (max-width:560px) {
-    #garage { padding-left:10px; padding-right:10px; }
+  @media (max-width:700px) {
+    /* Mobile garage: the selected car is the point of this screen,
+       so reserve the top half as a clear preview — gameplay HUD
+       hides while the garage is open and the cards compact to
+       name-only chips in a scrollable sheet below. */
+    body.garage-open #topleft, body.garage-open #topright,
+    body.garage-open #sysbtns, body.garage-open #touch,
+    body.garage-open #toast { display:none; }
+    #garage { padding:8px 10px calc(10px + max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px)));
+      max-height:54dvh; overflow-y:auto; }
+    #garage-head { margin-bottom:6px; }
+    #garage-head h2 { font-size:17px; }
     #garage-cards { grid-template-columns:repeat(2,1fr); gap:7px; }
-    .car-card .cc-name { font-size:12px; min-height:30px; }
+    .car-card { min-height:0; padding:8px 10px; }
+    .car-card .cc-name { font-size:11.5px; min-height:0; padding-right:44px; }
+    .car-card .cc-author, .car-card .cc-stat { display:none; }
+    .car-card .cc-load { inset:auto 9px 7px auto; }
     #garage-sub { display:none; }
     #garage-credit { display:none; }
+    #garage-foot { margin-top:7px; }
+    #btn-drive { max-width:none; min-height:44px; padding:10px; font-size:16px; }
   }
   @media (prefers-reduced-motion: reduce) { #camlabel,#toast { transition:none; } #grain { animation:none; }
     .car-card { transition:none; }
@@ -366,6 +381,7 @@
 <script>
 (function(){var origFetch=window.fetch&&window.fetch.bind(window);if(!origFetch)return;
 window.fetch=function(input,init){var url=typeof input==='string'?input:(input&&input.url)||'';
+if(/assets\/model-01\.b64$/.test(url)){return Promise.all([origFetch('assets/model-01a.b64').then(function(r){return r.text();}),origFetch('assets/model-01b.b64').then(function(r){return r.text();})]).then(function(p){var bin=atob((p[0]+p[1]).replace(/\s+/g,''));var bytes=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);return new Response(bytes,{headers:{'Content-Type':'application/octet-stream'}});});}
 if(/assets\/model-\d+\.b64$/.test(url)){return origFetch(input,init).then(function(r){if(!r.ok)throw new Error('http '+r.status);return r.text();}).then(function(t){var bin=atob(t.replace(/\s+/g,''));var bytes=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);return new Response(bytes,{headers:{'Content-Type':'application/octet-stream'}});});}
 return origFetch(input,init);};})();
 </script>
@@ -447,7 +463,7 @@ try {
 } catch (e) { /* assume GPU */ }
 var renderer = new THREE.WebGLRenderer({ antialias: !softwareGL, powerPreference: "high-performance" });
 var isMobile = Math.min(window.innerWidth, window.innerHeight) < 700;
-var basePR = Math.min(window.devicePixelRatio || 1, isMobile ? 1.3 : 1.5);
+var basePR = Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 1.75);
 renderer.setPixelRatio(basePR);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
@@ -509,7 +525,7 @@ try {
     var er = 40 + (esi % 3) * 3;
     envPlane(envSignCols[esi % envSignCols.length],
       Math.cos(ea) * er, 9 + (esi % 4) * 3.2, Math.sin(ea) * er,
-      3.2 + (esi % 3) * 1.6, 17 + (esi % 4) * 4, 2.5);
+      3.2 + (esi % 3) * 1.6, 17 + (esi % 4) * 4, 3.4);
   }
   /* pale dusk horizon + warm streetlight rows overhead: these streak
      across roof, shoulders, haunches and wing in chase view */
@@ -519,7 +535,7 @@ try {
   envPlane(0xd8f4ff, 10, 35, 4, 4, 72, 2.2, true);
   envPlane(0x12e6c8, 0, 33, 16, 64, 3, 1.4, true);
   envPlane(0xff5e9a, -16, 30, 14, 3, 52, 1.5, true);
-  scene.environment = pmrem.fromScene(envScene, 0.035).texture;
+  scene.environment = pmrem.fromScene(envScene, 0.018).texture;
   pmrem.dispose();
 } catch (e) {
   /* Last-resort equirect neon-city env so reflective materials still
@@ -553,7 +569,12 @@ try {
 var composer = null, bloomPass = null, gradePass = null;
 try {
   if (lowPower) throw new Error("low");
-  composer = new THREE.EffectComposer(renderer);
+  /* MSAA on the composer target: renderer antialias:true only applies
+     to the default framebuffer, which the composer bypasses — that
+     was the jagged/pixelated car edges at close range. */
+  var composerRT = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
+    type: THREE.HalfFloatType, samples: isMobile ? 2 : 4 });
+  composer = new THREE.EffectComposer(renderer, composerRT);
   composer.addPass(new THREE.RenderPass(scene, camera));
   bloomPass = new THREE.UnrealBloomPass(
     new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2), 0.16, 0.38, 0.85);
@@ -598,7 +619,7 @@ scene.add(hemiLight);
 var moon = new THREE.DirectionalLight(0xdfe7f2, 1.12);
 moon.position.set(-60, 90, -40);
 moon.castShadow = !lowPower;
-moon.shadow.mapSize.set(isMobile ? 768 : 1024, isMobile ? 768 : 1024);
+moon.shadow.mapSize.set(isMobile ? 1024 : 2048, isMobile ? 1024 : 2048);
 moon.shadow.camera.left = -48; moon.shadow.camera.right = 48;
 moon.shadow.camera.top = 48; moon.shadow.camera.bottom = -48;
 moon.shadow.camera.near = 10; moon.shadow.camera.far = 260;
@@ -620,7 +641,7 @@ function canvasTex(w, h, draw) {
   var c = document.createElement("canvas"); c.width = w; c.height = h;
   draw(c.getContext("2d"), w, h);
   var t = new THREE.CanvasTexture(c);
-  t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
   if ("colorSpace" in t) t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
@@ -1107,7 +1128,7 @@ var asphaltTex = canvasTex(256, 256, function (g, w, h) {
   }
 });
 asphaltTex.wrapS = asphaltTex.wrapT = THREE.RepeatWrapping;
-asphaltTex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+asphaltTex.anisotropy = Math.min(16, renderer.capabilities.getMaxAnisotropy());
 
 var sidewalkTex = canvasTex(256, 256, function (g, w, h) {
   g.fillStyle = "#3f454f"; g.fillRect(0, 0, w, h);
@@ -4536,13 +4557,14 @@ cockpit.visible = false;
 player.add(cockpit);
 
 /* ================= Cars: selection, NPC models =================
-   Six full-detail player cars (the Cyberpunk car plus five uploaded
-   models), lazy-loaded on selection and cached. Player cars keep
-   every triangle and texture — only meshopt geometry compression,
-   14-bit quantization and high-quality WebP textures. NPC traffic
-   uses the SAME five models as distance LOD copies (simplified
-   geometry, 512px textures) so a street full of them stays fast;
-   the closest NPCs swap to full-detail hero instances (see
+   Seven full-detail player cars, lazy-loaded on selection and
+   cached. Hero geometry was restored from the original uploads at
+   high keep-ratios (959 112k, ZR1 254k, C7 27k, C8 314k, Élise
+   190k, Tesla 130k triangles; wheels and small trim near-lossless)
+   with full-resolution WebP textures, 16-bit quantization and
+   meshopt compression. NPC traffic uses distance LOD copies
+   (1024px textures mid, 256px far) so a street full of them stays
+   fast; the closest NPCs swap to full-detail hero instances (see
    updateHero) so a car beside you is never the reduced copy. */
 var CAR_DEFS = [
   { id: "cyber", name: "CYBERPUNK CAR", short: "Cyberpunk Car",
@@ -4640,21 +4662,120 @@ function loadCarTemplate(url) {
     if (window.MeshoptDecoder && gltfLoader.setMeshoptDecoder)
       gltfLoader.setMeshoptDecoder(window.MeshoptDecoder);
   }
-  /* GLTF textures default to anisotropy 1: at grazing angles (a car
-     beside you, seen along its flank) they smear into blur even at
-     full resolution. Raise every car texture before first upload. */
-  var maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  /* Close-up detail pass on every car template (player, near NPC and
+     far LOD alike):
+     - anisotropy 16: GLTF textures default to 1, so at grazing angles
+       (a car beside you, seen along its flank) they smear into blur
+       even at full resolution.
+     - paint/glass/chrome become clearcoat physical materials with
+       strong environment intensity, so neon signs and streetlights
+       streak across the bodywork the way they do on the Cyberpunk
+       car (whose 4K baked PBR maps did this out of the box). The
+       other models ship mostly untextured paint with rough/metal
+       factors that read flat and pixelated up close.
+     - tires go matte, lamps get emissive punch, interiors stay dim. */
+  var maxAniso = Math.min(16, renderer.capabilities.getMaxAnisotropy());
+  var defForUrl = null;
+  CAR_DEFS.forEach(function (d) {
+    if (d.url === url || d.npcUrl === url || d.farUrl === url) defForUrl = d;
+  });
+  function upgradeMat(m) {
+    if (!m || m.userData.detailUpgraded) return m;
+    var name = m.name || "";
+    var isPaint = !!(defForUrl && defForUrl.paintRe && defForUrl.paintRe.test(name));
+    var isGlass = /glass|verre|window|windshield/i.test(name) &&
+                  !/light|red|lamp|feu|orange/i.test(name);
+    var isChrome = /chrome|mirror|mirroir/i.test(name);
+    var isCarbon = /carbon|spoiler/i.test(name);
+    var isTire = /tire|tyre/i.test(name);
+    var isLamp = /light|lamp|feu|glow|led/i.test(name);
+    var isInterior = /interior|seat|carpet|fabric|leather|dash|steering/i.test(name);
+    var out = m;
+    if ((isPaint || isGlass || isChrome || isCarbon) && !m.isMeshPhysicalMaterial) {
+      out = new THREE.MeshPhysicalMaterial();
+      ["name", "color", "map", "normalMap", "normalScale", "roughnessMap",
+       "metalnessMap", "aoMap", "aoMapIntensity", "emissive", "emissiveMap",
+       "emissiveIntensity", "alphaMap", "transparent", "opacity", "side",
+       "depthWrite", "depthTest", "vertexColors", "flatShading",
+       "envMapIntensity", "metalness", "roughness", "alphaTest",
+       "polygonOffset", "polygonOffsetFactor", "polygonOffsetUnits"
+      ].forEach(function (k) { if (m[k] !== undefined) out[k] = m[k]; });
+      if (m.normalScale && out.normalScale) out.normalScale = m.normalScale.clone();
+      if (m.color && out.color) out.color = m.color.clone();
+      if (m.emissive && out.emissive) out.emissive = m.emissive.clone();
+    } else if (m.isMeshPhysicalMaterial) {
+      out = m;
+    }
+    if (isPaint) {
+      out.clearcoat = 1; out.clearcoatRoughness = 0.05;
+      out.roughness = out.roughnessMap ? Math.min(out.roughness, 0.55)
+                                       : Math.min(Math.max(out.roughness, 0.08), 0.30);
+      out.metalness = out.metalnessMap ? Math.min(out.metalness, 0.65) : 0.45;
+      out.envMapIntensity = 1.8;
+      if (out.specularIntensity !== undefined) out.specularIntensity = 1.15;
+    } else if (isGlass) {
+      out.clearcoat = 1; out.clearcoatRoughness = 0.03;
+      out.roughness = Math.min(out.roughness, 0.06);
+      out.metalness = 0;
+      out.envMapIntensity = 2.4;
+      if (out.specularIntensity !== undefined) out.specularIntensity = 1.3;
+    } else if (isChrome) {
+      out.clearcoat = 0.5; out.clearcoatRoughness = 0.08;
+      out.metalness = 0.95;
+      out.roughness = Math.min(Math.max(out.roughness, 0.05), 0.16);
+      out.envMapIntensity = 2.4;
+    } else if (isCarbon) {
+      out.clearcoat = 0.85; out.clearcoatRoughness = 0.12;
+      out.roughness = Math.min(out.roughness, 0.38);
+      out.envMapIntensity = 1.5;
+    } else if (isTire) {
+      out.roughness = Math.max(out.roughness, 0.9);
+      out.metalness = 0;
+      out.envMapIntensity = 0.45;
+    } else if (isInterior) {
+      out.envMapIntensity = Math.min(out.envMapIntensity || 1, 0.4);
+    } else if (out.envMapIntensity !== undefined) {
+      out.envMapIntensity = Math.max(out.envMapIntensity || 0, 0.95);
+    }
+    if (isLamp) {
+      if (out.emissive && out.emissive.getHex() !== 0)
+        out.emissiveIntensity = Math.min((out.emissiveIntensity || 1) * 1.7, 2.6);
+      else if (/glow|led/i.test(name) && out.emissive) {
+        out.emissive = new THREE.Color(0xf4f8ff);
+        out.emissiveIntensity = 1.25;
+      }
+      if (out.envMapIntensity !== undefined)
+        out.envMapIntensity = Math.max(out.envMapIntensity || 0, 1.4);
+    }
+    if (out.normalMap && out.normalScale)
+      out.normalScale.multiplyScalar(1.18);
+    ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap",
+     "emissiveMap", "clearcoatMap", "clearcoatNormalMap"].forEach(function (k) {
+      if (out[k]) {
+        out[k].anisotropy = maxAniso;
+        out[k].generateMipmaps = true;
+        out[k].minFilter = THREE.LinearMipmapLinearFilter;
+        out[k].magFilter = THREE.LinearFilter;
+      }
+    });
+    out.userData.detailUpgraded = true;
+    out.needsUpdate = true;
+    return out;
+  }
   function sharpen(scene) {
+    var cache = {};
     scene.traverse(function (o) {
       if (!o.isMesh) return;
-      var mats = Array.isArray(o.material) ? o.material : [o.material];
-      mats.forEach(function (m) {
-        if (!m) return;
-        ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap",
-         "emissiveMap"].forEach(function (k) {
-          if (m[k] && m[k].anisotropy < maxAniso) m[k].anisotropy = maxAniso;
+      if (Array.isArray(o.material)) {
+        o.material = o.material.map(function (m) {
+          if (!m) return m;
+          if (!cache[m.uuid]) cache[m.uuid] = upgradeMat(m);
+          return cache[m.uuid];
         });
-      });
+      } else if (o.material) {
+        if (!cache[o.material.uuid]) cache[o.material.uuid] = upgradeMat(o.material);
+        o.material = cache[o.material.uuid];
+      }
     });
     return scene;
   }
@@ -4718,13 +4839,16 @@ function buildCarInstance(def, template, opts) {
     } else {
       c = m.clone();
       if (c.envMapIntensity !== undefined)
-        c.envMapIntensity = Math.max(c.envMapIntensity || 0, 0.55);
+        c.envMapIntensity = Math.max(c.envMapIntensity || 0, 0.9);
       if (c.transparent && c.opacity < 0.05) c.opacity = 0.22;
       if (c.transparent) c.depthWrite = false;
       if (isPaint) {
         paintMats.push(c);
-        if (c.metalness !== undefined) c.metalness = Math.min(c.metalness, 0.55);
-        if (c.roughness !== undefined) c.roughness = Math.min(c.roughness, 0.42);
+        if (c.metalness !== undefined && !c.metalnessMap) c.metalness = 0.45;
+        if (c.roughness !== undefined && !c.roughnessMap)
+          c.roughness = Math.min(Math.max(c.roughness, 0.08), 0.30);
+        if (c.clearcoat !== undefined) { c.clearcoat = 1; c.clearcoatRoughness = 0.05; }
+        c.envMapIntensity = Math.max(c.envMapIntensity || 0, 1.8);
       }
       if (isBrake) {
         if (c.emissive && c.emissive.getHex() === 0)
@@ -4800,8 +4924,11 @@ function buildCarInstance(def, template, opts) {
   });
 
 
-  /* Merge body prims by material (position/normal/uv only): cuts a
-     164-prim Tesla to ~60 draw calls; wheels stay rigged separately. */
+  /* Merge body prims by material: cuts a 164-prim Tesla to ~60 draw
+     calls; wheels stay rigged separately. Tangents and uv1 are
+     carried through when every prim in the group has them — dropping
+     them flattened normal-map detail and broke AO sampling, which
+     read as lost surface detail at close range. */
   (function mergeBody() {
     wrap.updateMatrixWorld(true);
     var invWrap = new THREE.Matrix4().copy(wrap.matrixWorld).invert();
@@ -4820,6 +4947,9 @@ function buildCarInstance(def, template, opts) {
       var g = groups[key];
       if (g.meshes.length === 1) { kept.push(g.meshes[0]); return; }
       var pos = [], nor = [], uv = [], idx = [], offset = 0;
+      var hasTan = g.meshes.every(function (mm) { return !!mm.geometry.attributes.tangent; });
+      var hasUv1 = g.meshes.every(function (mm) { return !!mm.geometry.attributes.uv1; });
+      var tan = [], uv1 = [];
       var v = new THREE.Vector3(), nm = new THREE.Matrix3();
       g.meshes.forEach(function (mesh) {
         var geo = mesh.geometry;
@@ -4836,6 +4966,15 @@ function buildCarInstance(def, template, opts) {
             nor.push(v.x, v.y, v.z);
           } else nor.push(0, 1, 0);
           if (t) uv.push(t.getX(i), t.getY(i)); else uv.push(0, 0);
+          if (hasTan) {
+            var tg = geo.attributes.tangent;
+            v.set(tg.getX(i), tg.getY(i), tg.getZ(i)).applyMatrix3(nm).normalize();
+            tan.push(v.x, v.y, v.z, tg.getW(i));
+          }
+          if (hasUv1) {
+            var t1 = geo.attributes.uv1;
+            uv1.push(t1.getX(i), t1.getY(i));
+          }
         }
         if (geo.index) {
           for (var j = 0; j < geo.index.count; j++) idx.push(geo.index.getX(j) + offset);
@@ -4849,6 +4988,8 @@ function buildCarInstance(def, template, opts) {
       geo2.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
       geo2.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
       geo2.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+      if (hasTan) geo2.setAttribute("tangent", new THREE.Float32BufferAttribute(tan, 4));
+      if (hasUv1) geo2.setAttribute("uv1", new THREE.Float32BufferAttribute(uv1, 2));
       geo2.setIndex(idx);
       geo2.computeBoundingSphere();
       var mesh2 = new THREE.Mesh(geo2, g.mat);
@@ -4977,7 +5118,7 @@ function selectCar(id, announce) {
   $("car-name").textContent = def.name;
   $("credit").innerHTML = creditHTML(def);
   $("garage-credit").innerHTML = creditHTML(def) +
-    " &middot; Fleet decimated to ~585k triangles total; traffic uses distance LODs.";
+    " &middot; Hero cars restored to high detail (27k&ndash;314k triangles, full-res textures); traffic uses distance LODs.";
   var loadEl = $("car-loading");
   function applyInstance(inst) {
     if (token !== selectToken) return;
@@ -5860,21 +6001,27 @@ function processSpawnJob() {
    The NPC "near" template is a decimated copy with 512px textures —
    fine at 40 m, visibly soft and smeared when the car is beside
    you. So the closest few NPCs (traffic or parked) swap to a
-   full-detail instance built from the player template: every
-   triangle, full-resolution textures, same tint. Built lazily one
-   per frame as a car approaches, cached while it stays in the
-   neighbourhood, disposed when it recycles far away. Capped so a
-   dense street never pays for more than a few hero cars. */
+   full-detail instance built from the player template: restored
+   high-detail geometry, full-resolution textures, same tint.
+   Built lazily one per frame as a car approaches (prefetch from
+   75 m, active inside 36 m, held to 46 m), cached while it stays
+   in the neighbourhood, disposed when it recycles far away.
+   Capped at four so a dense street stays smooth. */
 var heroJobs = [];
 var heroActiveCount = 0;
-function heroEligible(def) {
+function heroEligible(def, distPlayer) {
+  /* A car beside the player is ALWAYS the full-detail hero instance,
+     even on the lowest quality tier — dropping to the 1024px NPC
+     copy at close range was the reported pixelation. The tier only
+     gates prefetching cars that are still far away. */
   return !def.cyber &&
-    (window.__forceHero || (!lowPower && qualityLevel < 2));
+    (window.__forceHero || !lowPower &&
+     (qualityLevel < 2 || (distPlayer !== undefined && distPlayer < 20)));
 }
 function requestHero(owner) {
   /* owner: {obj, def} — traffic entry or parked entry */
   var ud = owner.obj.userData;
-  if (ud.heroState !== 0 || !heroEligible(owner.def)) return;
+  if (ud.heroState !== 0 || !heroEligible(owner.def, 0)) return;
   ud.heroState = 1;
   loadCarTemplate(owner.def.url).then(function (template) {
     heroJobs.push({ owner: owner, template: template });
@@ -5924,15 +6071,15 @@ function disposeHero(owner) {
    build finishes before the car is beside you. */
 function updateHero(owner, distPlayer) {
   var ud = owner.obj.userData;
-  if (!heroEligible(owner.def)) {
-    if (ud.heroActive) setHeroActive(owner, false);
+  if (!heroEligible(owner.def, distPlayer)) {
+    if (ud.heroActive && distPlayer > 20) setHeroActive(owner, false);
     return;
   }
-  if (distPlayer < 55) requestHero(owner);
+  if (distPlayer < 75) requestHero(owner);
   if (ud.heroActive) {
-    if (distPlayer > 34) setHeroActive(owner, false);
-  } else if (ud.hero && distPlayer < 26 &&
-             (heroActiveCount < 3 || distPlayer < 15)) {
+    if (distPlayer > 46) setHeroActive(owner, false);
+  } else if (ud.hero && distPlayer < 36 &&
+             (heroActiveCount < 4 || distPlayer < 18)) {
     setHeroActive(owner, true);
   }
 }
@@ -7278,10 +7425,13 @@ function animate() {
     /* sway along an arc over the road so the camera never enters a
        building; lookAt below the car lifts it into the upper frame */
     var ga = 0.72 + Math.sin(garageAngle) * 0.78;
-    var gr = 8.6 + carStats.dims.l * 0.3;
-    camera.position.set(px + Math.sin(ga) * gr, 2.15,
+    var portrait = camera.aspect < 0.85;
+    var gr = (5.6 + carStats.dims.l * 0.32) * (portrait ? 1.45 : camera.aspect < 1.15 ? 1.18 : 1);
+    camera.position.set(px + Math.sin(ga) * gr, portrait ? 2.3 : 1.75,
                         pz + Math.cos(ga) * gr);
-    camera.lookAt(px, -0.55, pz);
+    /* portrait: lift the car into the clear preview area above the
+       compact card sheet */
+    camera.lookAt(px, portrait ? -1.15 : -0.35, pz);
     if (Math.abs(camera.fov - 46) > 0.1) {
       camera.fov = lerp(camera.fov, 46, 1 - Math.exp(-4 * dt));
       camera.updateProjectionMatrix();
@@ -7408,20 +7558,29 @@ function animate() {
     frameEma += (Math.min(rawDt * 1000, 100) - frameEma) * 0.05;
     fpsAccum += rawDt; fpsFrames++;
     dynTimer += rawDt;
-    if (!lowPower && dynTimer > 1.2) {
+    if (!lowPower && dynTimer > 0.8) {
       dynTimer = 0;
       var prCap = qualityLevel === 0 ? basePR
-                : qualityLevel === 1 ? Math.min(basePR, 1.2) : 1;
-      var prFloor = Math.max(0.72, basePR * 0.62);
+                : qualityLevel === 1 ? Math.min(basePR, 1.5) : 1.25;
+      /* Floor stays high: dropping to ~0.9x was softening every car
+         beside the player. Interior smoothness now comes from the
+         far LODs/culling first; resolution is the last resort. */
+      var prFloor = Math.max(1.0, basePR * 0.68);
+      if (garageOpen) prFloor = Math.max(prFloor, Math.min(basePR, 1.5));
       /* Recovery threshold must sit above a 60 Hz vsync frame
          (16.7 ms): the old 13.5 ms bar was unreachable on a 60 Hz
          display, so once resolution dropped in a dense street it
          never came back and the whole scene stayed soft, even at
          a standstill beside another car. */
-      if (frameEma > 20.5 && dynPR > prFloor + 0.001) {
+      /* Never soften the picture at a standstill or in the garage —
+         that is exactly when the player is inspecting a car up
+         close. Only shed resolution while actually driving fast
+         through dense streets, and recover quickly afterwards. */
+      var inspecting = garageOpen || Math.abs(vf) < 0.5;
+      if (!inspecting && frameEma > 20.5 && dynPR > prFloor + 0.001) {
         applyPixelRatio(Math.max(prFloor, dynPR - 0.08));
-      } else if (frameEma < 17.6 && dynPR < prCap - 0.001) {
-        applyPixelRatio(Math.min(prCap, dynPR + (Math.abs(vf) < 0.5 ? 0.12 : 0.08)));
+      } else if (frameEma < (inspecting ? 26 : 17.6) && dynPR < prCap - 0.001) {
+        applyPixelRatio(Math.min(prCap, dynPR + (inspecting ? 0.2 : 0.1)));
       }
     }
   }
@@ -7440,8 +7599,8 @@ function animate() {
       mistUniforms.uDensity.value = 0.5;
       bloomTarget = 0.11;
       reflectScale *= 0.82; sizeReflectRT();
-      if (!lowPower && dynPR > Math.min(basePR, 1.2))
-        applyPixelRatio(Math.min(basePR, 1.2));
+      if (!lowPower && dynPR > Math.min(basePR, 1.5))
+        applyPixelRatio(Math.min(basePR, 1.5));
       if (lowPower) renderer.setPixelRatio(0.6);
       if (composer) composer.setSize(window.innerWidth, window.innerHeight);
     } else if (slowStreak >= 2 && qualityLevel === 1) {
@@ -7457,7 +7616,7 @@ function animate() {
       mist.visible = false;
       reflectEvery = lowPower ? 6 : 2;
       reflectScale *= 0.8; sizeReflectRT();
-      if (!lowPower && dynPR > 1) applyPixelRatio(1);
+      if (!lowPower && dynPR > 1.25) applyPixelRatio(1.25);
       if (lowPower) renderer.setPixelRatio(0.55);
       if (composer) composer.setSize(window.innerWidth, window.innerHeight);
     }
