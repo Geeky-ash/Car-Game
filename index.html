@@ -1837,6 +1837,14 @@ var roadLen = BOUND * 2 + 30;
 /* Planar-reflection wet asphalt: the neon city mirrored in the road,
    smeared vertically and broken up by rain ripples and puddle masks. */
 var wetRoad = null, wetRoadFallback = null, reflectRT = null, reflectCam = null;
+/* Nearest traffic/parked cars get the same road-shader grounding as
+   the player (contact AO, tyre pools, moon-offset cast shadow and
+   lamp pools), so the shadow darkens the puddle reflection itself
+   instead of sitting on top of it as a decal. Slots are refilled
+   every frame from the cars nearest the player; the merged contact
+   mesh on each car (see makeCarGrounding) carries the grounding
+   beyond slot range and through every LOD/hero swap. */
+var NPC_GROUND_SLOTS = lowPower ? 8 : (isMobile ? 12 : 16);
 /* Planar reflection runs on EVERY tier — low-power devices just get a
    smaller target. Disabling it in the fallback was why the road showed
    only coloured pools with no mirrored city.
@@ -1919,6 +1927,13 @@ function sizeReflectRT() {
     uCarRight: { value: new THREE.Vector2(1, 0) },
     uBrake: { value: 0 },
     uRoll: { value: 0 },
+    /* NPC/parked grounding slots: A = (x, z, forwardX, forwardZ),
+       B = (halfWidth, halfLength, brakeOrParkedLamp, strength).
+       Parked cars encode dim lamps as a negative B.z. */
+    uNpcGroundA: { value: Array.from({ length: NPC_GROUND_SLOTS },
+      function () { return new THREE.Vector4(0, 0, 0, -1); }) },
+    uNpcGroundB: { value: Array.from({ length: NPC_GROUND_SLOTS },
+      function () { return new THREE.Vector4(0.95, 2.3, 0, 0); }) },
     /* 1 when rendering straight to canvas (no composer): custom shaders
        bypass three's tone-mapping/sRGB chunks, so the road must encode
        its own output or it renders near-black in the fallback path. */
@@ -1943,9 +1958,14 @@ function sizeReflectRT() {
       "uniform float uTime; uniform float uDirect; uniform vec3 uFogColor; uniform float uFogNear; uniform float uFogFar;",
       "uniform float uWet; uniform float uRain;",
       "uniform vec2 uCarPos; uniform vec2 uCarDir; uniform vec2 uCarRight; uniform float uBrake; uniform float uRoll;",
+      "uniform vec4 uNpcGroundA[" + NPC_GROUND_SLOTS + "]; uniform vec4 uNpcGroundB[" + NPC_GROUND_SLOTS + "];",
       "varying vec4 vUvP; varying vec2 vWorld; varying float vDist; varying vec3 vWorldPos;",
       "vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }",
       "float gauss(float x){ return exp(-x*x); }",
+      /* plateau ellipse: dark under the whole footprint, feathered rim.
+         A plain radial blob is already faint at the car's flanks,
+         which is why traffic read as floating beside the player. */
+      "float softEllipse(vec2 q){ return 1.0 - smoothstep(0.48, 1.0, sqrt(dot(q, q))); }",
       "void main(){",
       " vec2 proj = clamp(vUvP.xy / max(vUvP.w, 0.0001), 0.002, 0.998);",
       /* ---- partial wetness: standing water only in patches ---- */
@@ -2016,12 +2036,50 @@ function sizeReflectRT() {
       " float castSh = gauss(slx / 1.55) * gauss(slz / 3.3);",
       " float shadowF = 1.0 - clamp(aoWide * 0.40 + aoCore * 0.38 + tireAO * 0.42 + castSh * 0.26, 0.0, 0.88);",
       " col *= shadowF;",
+      /* ---- NPC + parked grounding: same recipe as the player ---- */
+      " float npcOcc = 0.0; vec3 npcLight = vec3(0.0);",
+      " for (int i = 0; i < " + NPC_GROUND_SLOTS + "; i++) {",
+      "  vec4 ga = uNpcGroundA[i]; vec4 gb = uNpcGroundB[i];",
+      "  if (gb.w <= 0.001) continue;",
+      "  vec2 nrel = vWorld - ga.xy;",
+      "  if (dot(nrel, nrel) > 1156.0) continue;",   /* lamp pools reach ~25 m */
+      "  vec2 nfwd = ga.zw; vec2 nright = vec2(-nfwd.y, nfwd.x);",
+      "  float nlx = dot(nrel, nright); float nlz = dot(nrel, nfwd);",
+      "  float nhw = gb.x; float nhl = gb.y;",
+      "  float nWide = softEllipse(vec2(nlx / (nhw + 0.72), nlz / (nhl + 0.78)));",
+      "  float nCore = softEllipse(vec2(nlx / (nhw * 0.98), nlz / (nhl * 0.98)));",
+      "  float tireDx = (abs(nlx) - nhw * 0.84) / 0.34;",
+      "  float tireDz = (abs(nlz) - nhl * 0.61) / 0.60;",
+      "  float nTire = exp(-(tireDx * tireDx + tireDz * tireDz));",
+      /* moon sits at player + (-60, 90, -40): every car's cast shadow
+         falls the same world direction, offset (+0.92, +0.61) */
+      "  vec2 castRel = nrel - vec2(0.92, 0.61);",
+      "  float nCast = softEllipse(vec2(dot(castRel, nright) / (nhw + 0.62),",
+      "                                  dot(castRel, nfwd) / (nhl + 0.72)));",
+      "  float occ = clamp(nWide * 0.36 + nCore * 0.44 + nTire * 0.50 + nCast * 0.32,",
+      "                    0.0, 0.92) * gb.w;",
+      "  npcOcc = 1.0 - (1.0 - npcOcc) * (1.0 - occ);",
+      "  float lamp = gb.z < 0.0 ? -gb.z : 1.0;",
+      "  float nBrake = max(gb.z, 0.0);",
+      "  float wetLight = 0.34 + 0.66 * clamp(puddleEff + damp * 0.55, 0.0, 1.0);",
+      "  float nHead = gauss((abs(nlx) - nhw * 0.62) / (nhw * 1.02))",
+      "              * smoothstep(nhl - 1.2, nhl + 3.8, nlz)",
+      "              * (1.0 - smoothstep(nhl + 10.0, nhl + 21.0, nlz));",
+      "  float nTail = gauss(nlx / (nhw * 1.08))",
+      "              * smoothstep(-nhl - 9.5, -nhl - 3.2, nlz)",
+      "              * (1.0 - smoothstep(-nhl - 1.6, -nhl + 0.8, nlz));",
+      "  npcLight += (vec3(0.040, 0.048, 0.057) * nHead",
+      "             + vec3(0.034, 0.004, 0.007) * nTail * (0.55 + nBrake * 1.9))",
+      "             * lamp * wetLight * gb.w;",
+      " }",
+      " col *= 1.0 - npcOcc;",   /* darkens asphalt AND puddle reflection */
       " float headPool = gauss((abs(lx) - 0.72) / 1.65) * smoothstep(-1.5, 5.0, lz) * (1.0 - smoothstep(11.0, 30.0, lz));",
       " col += vec3(0.040,0.048,0.056) * headPool * (0.30 + puddleEff * 0.85 + damp * 0.4);",
       " float tailPool = gauss(lx / 1.5) * (1.0 - smoothstep(-3.0, 1.5, lz)) * smoothstep(-13.0, -6.0, lz);",
       " col += vec3(0.030,0.004,0.006) * tailPool * (0.5 + uBrake * 1.6) * (0.35 + puddleEff * 0.8);",
       " float under = gauss(lx / 1.05) * gauss(lz / 2.5);",
       " col += vec3(0.002,0.010,0.013) * under * (0.4 + puddleEff * 0.7);",  /* contained underglow */
+      " col += npcLight;",   /* traffic head/tail pools, brake flare included */
       " float fogF = smoothstep(uFogNear, uFogFar, vDist);",
       " col = mix(col, uFogColor, fogF);",
       " if (uDirect > 0.5) col = pow(aces(col * 1.08), vec3(0.4545));",
@@ -3851,6 +3909,109 @@ function buildLoftedBody() {
   return geo;
 }
 
+/* ================= Car grounding mesh =================
+   One merged, shared-geometry mesh per car carries everything that
+   visually seats it on the road: a plateau contact shadow (dark
+   across the whole footprint, feathered rim — the old radial blob
+   was already faint at the flanks), a tighter underbody core, a
+   dark pool under each tyre at its exact axle position, and
+   vertical AO planes tucked inside the sills and wheel arches so
+   the underbody reads deep instead of hollow. It lives on the
+   car's outer group, outside the near/far/hero LOD instances, so
+   grounding never pops or fades during a crossfade. The road
+   shader adds the moon-offset cast shadow and lamp pools for the
+   nearest cars; this mesh keeps every car grounded at any range,
+   rain or dry. Atlas texture: left half radial contact falloff,
+   right half vertical AO gradient with feathered ends. */
+var carGroundTex = canvasTex(512, 256, function (g, w, h) {
+  g.clearRect(0, 0, w, h);
+  var gr = g.createRadialGradient(128, 128, 4, 128, 128, 126);
+  gr.addColorStop(0, "rgba(0,0,0,.96)");
+  gr.addColorStop(0.42, "rgba(0,0,0,.90)");
+  gr.addColorStop(0.68, "rgba(0,0,0,.64)");
+  gr.addColorStop(0.86, "rgba(0,0,0,.28)");
+  gr.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+  var side = g.createLinearGradient(0, 256, 0, 0);
+  side.addColorStop(0, "rgba(0,0,0,.55)");
+  side.addColorStop(0.55, "rgba(0,0,0,.30)");
+  side.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = side; g.fillRect(256, 0, 256, 256);
+  var ends = g.createLinearGradient(256, 0, 512, 0);
+  ends.addColorStop(0, "rgba(0,0,0,1)");
+  ends.addColorStop(0.22, "rgba(0,0,0,0)");
+  ends.addColorStop(0.78, "rgba(0,0,0,0)");
+  ends.addColorStop(1, "rgba(0,0,0,1)");
+  g.globalCompositeOperation = "destination-out";
+  g.fillStyle = ends; g.fillRect(256, 0, 256, 256);
+  g.globalCompositeOperation = "source-over";
+});
+carGroundTex.wrapS = carGroundTex.wrapT = THREE.ClampToEdgeWrapping;
+var carGroundMatNpc = new THREE.MeshBasicMaterial({ map: carGroundTex,
+  color: 0x000000, transparent: true, opacity: 0.82, depthWrite: false,
+  side: THREE.DoubleSide, polygonOffset: true,
+  polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+var carGroundMatPlayer = carGroundMatNpc.clone();
+carGroundMatPlayer.opacity = 0.70;   /* player also has road-shader AO */
+var carGroundGeoCache = {};
+function carGroundGeometry(def, wheels) {
+  var dims = def.dims, hw = dims.w / 2, hl = dims.l / 2;
+  var pts = (wheels && wheels.length) ? wheels.map(function (w) {
+    return [w.position.x, w.position.z];
+  }) : [[-hw * 0.84, -hl * 0.61], [hw * 0.84, -hl * 0.61],
+        [-hw * 0.84, hl * 0.61], [hw * 0.84, hl * 0.61]];
+  var key = def.id + "|" + dims.w + "x" + dims.l + "|" + pts.map(function (p) {
+    return p[0].toFixed(2) + "," + p[1].toFixed(2);
+  }).join(";");
+  if (carGroundGeoCache[key]) return carGroundGeoCache[key];
+  var pos = [], uv = [], idx = [];
+  function quad(p, u0, v0, u1, v1) {
+    var base = pos.length / 3;
+    p.forEach(function (pt) { pos.push(pt[0], pt[1], pt[2]); });
+    uv.push(u0, v0, u1, v0, u1, v1, u0, v1);
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+  function groundQuad(cx, cz, qw, ql, y) {
+    quad([[cx - qw / 2, y, cz - ql / 2], [cx + qw / 2, y, cz - ql / 2],
+          [cx + qw / 2, y, cz + ql / 2], [cx - qw / 2, y, cz + ql / 2]],
+         0.012, 0.012, 0.488, 0.988);
+  }
+  function sideQuad(x, y0, y1, z0, z1) {
+    quad([[x, y0, z0], [x, y0, z1], [x, y1, z1], [x, y1, z0]],
+         0.512, 0.012, 0.988, 0.988);
+  }
+  groundQuad(0, 0, dims.w + 1.25, dims.l + 1.35, 0.058);   /* wide contact */
+  groundQuad(0, 0, dims.w + 0.22, dims.l + 0.32, 0.064);   /* underbody core */
+  pts.forEach(function (p) {
+    groundQuad(p[0], p[1], 0.86, 1.30, 0.072);             /* tyre pool */
+  });
+  var wheelR = def.wheelR || 0.35;
+  [-1, 1].forEach(function (sd) {
+    sideQuad(sd * (hw - 0.16), 0.07, 0.48, -dims.l * 0.36, dims.l * 0.36);
+    pts.forEach(function (p) {
+      if (Math.sign(p[0]) !== sd) return;
+      sideQuad(sd * (hw - 0.20), 0.05, wheelR * 2 + 0.16,
+               p[1] - wheelR - 0.14, p[1] + wheelR + 0.14);  /* arch AO */
+    });
+  });
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(idx);
+  geo.computeBoundingSphere();
+  carGroundGeoCache[key] = geo;
+  return geo;
+}
+function makeCarGrounding(def, wheels, isPlayer) {
+  var mesh = new THREE.Mesh(carGroundGeometry(def, wheels),
+    isPlayer ? carGroundMatPlayer : carGroundMatNpc);
+  mesh.name = "carGrounding";
+  mesh.renderOrder = 6;   /* above additive road streaks/glow pools */
+  mesh.userData.noReflect = true;
+  mesh.userData.carGrounding = true;
+  return mesh;
+}
+
 function createCar(opts) {
   opts = opts || {};
   var type = opts.type || "sedan";
@@ -4090,28 +4251,11 @@ function createCar(opts) {
     mirrors(suv ? 1.18 : 1.1, -0.72);
     addWheels(suv ? 0.41 : 0.38, 0.32, 0.89, -1.5, 1.52);
   }
-  /* layered contact shadow: wide soft pool + tight dark core. Rendered
-     above the additive road streaks so light decals never paint over
-     the shadow — that was a big part of the "floating car" look. */
-  var blob = new THREE.Mesh(new THREE.PlaneGeometry(dims.w + 1.45, dims.l + 1.55),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000, transparent: true, opacity: 0.66, depthWrite: false }));
-  blob.rotation.x = -Math.PI / 2; blob.position.y = 0.062; blob.renderOrder = 6;
-  car.add(blob);
-  var core = new THREE.Mesh(new THREE.PlaneGeometry(dims.w + 0.25, dims.l + 0.35),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000, transparent: true, opacity: 0.58, depthWrite: false }));
-  core.rotation.x = -Math.PI / 2; core.position.y = 0.066; core.renderOrder = 6;
-  car.add(core);
-  /* per-wheel contact patches (tight grounding shadow at each tyre) */
-  var patchMat = new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000,
-    transparent: true, opacity: 0.58, depthWrite: false });
-  wheels.forEach(function (w) {
-    var patch = new THREE.Mesh(new THREE.PlaneGeometry(0.78, 1.18), patchMat);
-    patch.rotation.x = -Math.PI / 2;
-    patch.position.set(w.position.x, 0.07, w.position.z);
-    patch.renderOrder = 7;
-    car.add(patch);
-  });
+  var grounding = makeCarGrounding(
+    { id: "proc-" + type, dims: dims, wheelR: 0.40 }, wheels, !!opts.hero);
+  car.add(grounding);
   car.userData = { wheels: wheels, frontWheels: frontWheels, dims: dims, type: type,
+    grounding: grounding,
     hideInCockpit: hideInCockpit,
     wheelBaseY: wheels.map(function (w) { return w.position.y; }) };
   return car;
@@ -5074,30 +5218,28 @@ function buildCarInstance(def, template, opts) {
     });
     bodyMeshes = kept.concat(merged);
   })();
-  if (!opts.noFx) addCarFx(wrap, def, opts.player);
+  var fx = opts.noFx ? null : addCarFx(wrap, def, opts.player, rigWheels);
   wrap.userData = {
     wheels: rigWheels, frontWheels: rigFront,
     wheelBaseY: rigWheels.map(function (w) { return w.position.y; }),
     dims: def.dims, hideInCockpit: bodyMeshes,
     paintMats: paintMats, brakeMats: brakeMats,
-    tailGlow: wrap.userData.tailGlow || null, def: def
+    tailGlow: fx ? fx.tailGlow : null,
+    grounding: fx ? fx.grounding : null, def: def
   };
   return wrap;
 }
-function addCarFx(wrap, def, isPlayer) {
-  /* grounding: contact shadow blob + lamp glow matched to the body */
-  var blob = new THREE.Mesh(new THREE.PlaneGeometry(def.dims.w + 1.3, def.dims.l + 1.4),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000, transparent: true,
-      opacity: 0.62, depthWrite: false }));
-  blob.rotation.x = -Math.PI / 2; blob.position.y = 0.06; blob.renderOrder = 6;
-  wrap.add(blob);
-  var core = new THREE.Mesh(new THREE.PlaneGeometry(def.dims.w + 0.15, def.dims.l + 0.25),
-    new THREE.MeshBasicMaterial({ map: glowTex, color: 0x000000, transparent: true,
-      opacity: 0.55, depthWrite: false }));
-  core.rotation.x = -Math.PI / 2; core.position.y = 0.065; core.renderOrder = 6;
-  wrap.add(core);
+var carHeadGlowMat = new THREE.SpriteMaterial({ map: glowTex, color: 0xbfe2ff,
+  transparent: true, opacity: 0.22, depthWrite: false,
+  blending: THREE.AdditiveBlending });
+function addCarFx(wrap, def, isPlayer, wheels) {
+  /* Grounding mesh + lamp glow, attached to the OUTER car group so
+     near/far/hero LOD swaps underneath it never touch the shadow. */
+  var grounding = makeCarGrounding(def, wheels, isPlayer);
+  wrap.add(grounding);
   [-0.36, 0.36].forEach(function (fx) {
-    var hg = glowSprite(0xbfe2ff, 0.85, 0.22);
+    var hg = new THREE.Sprite(carHeadGlowMat);
+    hg.scale.set(0.85, 0.85, 1);
     hg.position.set(fx * def.dims.w, 0.62, -def.dims.l / 2 - 0.12);
     wrap.add(hg);
   });
@@ -5110,9 +5252,9 @@ function addCarFx(wrap, def, isPlayer) {
       depthWrite: false, blending: THREE.AdditiveBlending }));
     under.rotation.x = -Math.PI / 2;
     under.scale.set(2.15, 4.9, 1); under.position.set(0, 0.058, 0);
-    under.renderOrder = 5; wrap.add(under);
+    under.renderOrder = 7; wrap.add(under);   /* glow spills over the shadow */
   }
-  wrap.userData.tailGlow = tg;
+  return { grounding: grounding, tailGlow: tg };
 }
 function setInstanceOpacity(inst, k) {
   var ud = inst.userData;
@@ -5182,7 +5324,7 @@ function setProceduralVisible(v) {
   }
   proceduralMeshes.forEach(function (o) {
     var mats = Array.isArray(o.material) ? o.material : [o.material];
-    var keepFx = !o.isSprite && mats.some(function (m) {
+    var keepFx = !o.isSprite && !o.userData.carGrounding && mats.some(function (m) {
       return m && m.transparent && m.color &&
         (m.color.getHex() === 0x000000 || m.blending === THREE.AdditiveBlending);
     });
@@ -5213,6 +5355,7 @@ function selectCar(id, announce) {
     player.userData.frontWheels = inst.userData.frontWheels;
     player.userData.wheelBaseY = inst.userData.wheelBaseY;
     player.userData.dims = def.dims;
+    player.userData.grounding = inst.userData.grounding;
     player.userData.hideInCockpit = inst.userData.hideInCockpit;
     playerBrakeMats = inst.userData.brakeMats;
     cockpitEye = { x: 0.38, y: Math.max(0.98, def.dims.h * 0.84), back: 0.32,
@@ -5965,13 +6108,14 @@ function spawnTrafficCar(def, template, staged, farTemplate) {
   }
   inst.add(near);
   if (far) { far.visible = false; inst.add(far); }
-  addCarFx(inst, def, false);
+  var fx = addCarFx(inst, def, false, near.userData.wheels);
   inst.userData = {
     wheels: near.userData.wheels, frontWheels: near.userData.frontWheels,
     farWheels: far ? far.userData.wheels : [],
     farFrontWheels: far ? far.userData.frontWheels : [],
     brakeMats: near.userData.brakeMats.concat(far ? far.userData.brakeMats : []),
-    tailGlow: inst.userData.tailGlow, near: near, far: far, lodK: 0,
+    tailGlow: fx.tailGlow, grounding: fx.grounding,
+    near: near, far: far, lodK: 0,
     tint: tint, hero: null, heroState: 0, heroActive: false
   };
   var start, dx, dz;
@@ -6027,11 +6171,11 @@ function spawnParkedCar(def, template, farTemplate) {
   var inst = new THREE.Group();
   inst.add(near);
   if (far) { far.visible = false; inst.add(far); }
-  addCarFx(inst, def, false);
+  var fx = addCarFx(inst, def, false, near.userData.wheels);
   inst.userData = { near: near, far: far, lodK: 0, tint: tint,
     hero: null, heroState: 0, heroActive: false, parkedFar: false,
     brakeMats: near.userData.brakeMats.concat(far ? far.userData.brakeMats : []),
-    tailGlow: inst.userData.tailGlow };
+    tailGlow: fx.tailGlow, grounding: fx.grounding };
   for (var tries = 0; tries < 12; tries++) {
     var vertical = Math.random() < 0.5;
     var road = pick(ROADS), along = rand(-BOUND + 24, BOUND - 24);
@@ -6181,6 +6325,48 @@ function updateHero(owner, distPlayer) {
   } else if (ud.hero && distPlayer < 36 &&
              (heroActiveCount < 4 || distPlayer < 18)) {
     setHeroActive(owner, true);
+  }
+}
+
+/* Refill the road-shader grounding slots with the traffic/parked
+   cars nearest the player. Runs every frame so shadows and lamp
+   pools track yaw/position exactly (no lag, no floating offset);
+   strength fades out by ~96 m where the merged contact mesh and
+   fog carry the read, so slot churn never pops. */
+var npcGroundCandidates = [];
+var npcGroundCount = 0;
+function npcGroundSort(a, b) { return a._groundD2 - b._groundD2; }
+function updateNpcGrounding() {
+  if (!wetRoad) return;
+  var cand = npcGroundCandidates;
+  cand.length = 0;
+  for (var i = 0; i < traffic.length; i++) {
+    var t = traffic[i];
+    if (!t.obj.visible) continue;
+    var dx = t.x - px, dz = t.z - pz;
+    t._groundD2 = dx * dx + dz * dz;
+    if (t._groundD2 < 9216) cand.push(t);          /* 96 m */
+  }
+  for (var j = 0; j < parkedCars.length; j++) {
+    var pk = parkedCars[j];
+    if (!pk.obj.visible) continue;
+    var pdx = pk.x - px, pdz = pk.z - pz;
+    pk._groundD2 = pdx * pdx + pdz * pdz;
+    if (pk._groundD2 < 9216) cand.push(pk);
+  }
+  cand.sort(npcGroundSort);
+  var ru = wetRoad.userData.uniforms;
+  npcGroundCount = Math.min(cand.length, NPC_GROUND_SLOTS);
+  for (var s = 0; s < NPC_GROUND_SLOTS; s++) {
+    var ga = ru.uNpcGroundA.value[s], gb = ru.uNpcGroundB.value[s];
+    if (s >= cand.length) { gb.w = 0; continue; }
+    var c = cand[s];
+    var dist = Math.sqrt(c._groundD2);
+    var sf = clamp((96 - dist) / 34, 0, 1);
+    ga.set(c.x, c.z, -Math.sin(c.angle), -Math.cos(c.angle));
+    gb.set(c.def.dims.w / 2, c.def.dims.l / 2,
+           c.brakeGlow !== undefined ? c.brakeGlow : -0.22,
+           sf * sf * (3 - 2 * sf));
   }
 }
 
@@ -6978,6 +7164,12 @@ function stepTraffic(dt) {
       clamp((targetSpeed - t.speed) * 0.004, -0.02, 0.02), 1 - Math.exp(-4 * dt));
     t.obj.rotation.z = t.baseRoll + clamp(t.rockRoll, -0.09, 0.09);
     t.obj.rotation.x = t.basePitch + clamp(t.rockPitch, -0.08, 0.08);
+    /* shadow stays flat on the asphalt while the body rocks over it */
+    var tGround = t.obj.userData.grounding;
+    if (tGround) {
+      tGround.rotation.x = -t.obj.rotation.x;
+      tGround.rotation.z = -t.obj.rotation.z;
+    }
     /* distance LOD: full-detail hero beside the player, NPC near
        template to 60 m, smooth crossfade 60-88 m, far beyond.
        Inside 40 m the blend snaps fully opaque — a semi-transparent
@@ -7547,6 +7739,12 @@ function animate() {
     ru.uBrake.value += ((input.brake ? 1 : 0) - ru.uBrake.value) * Math.min(1, dt * 10);
     ru.uRoll.value = player.rotation.z;
   }
+  updateNpcGrounding();
+  var pGround = player.userData.grounding;
+  if (pGround) {
+    pGround.rotation.x = -player.rotation.x;
+    pGround.rotation.z = -player.rotation.z;
+  }
   if (hazeUniforms) hazeUniforms.uDriftTime.value += dt * (0.55 + rainState.gust * 1.15) * (0.35 + 0.65 * rainFade);
   if (gradePass) {
     var blurK = reducedMotion ? 0 : clamp((Math.abs(vf) - 16) / 46, 0, 1);
@@ -7667,6 +7865,7 @@ function animate() {
       set tlPhase(v) { tlPhase = v; tlTimer = 0; setTrafficPhase(v); },
       tlState: tlState,
       get heroActiveCount() { return heroActiveCount; },
+      get npcGroundCount() { return npcGroundCount; },
       get kb() { return { x: kbX, z: kbZ }; },
       get yawVel() { return yawVel; },
       stepPlayer: stepPlayer, stepTraffic: stepTraffic, collide: collide,
